@@ -1,22 +1,24 @@
 import uuid
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request , Response 
+from fastapi import FastAPI, Request, Response
 import structlog
-from pydantic_Settings import BaseSettings, SettingsConfigDict 
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# 1. Configuration: Safely read environment variables
 class Settings(BaseSettings):
-    enviornment :  str = "local"
-    database_url : str = "postgresql+psycopg://foreman:foreman@db:5432/foreman"
-    log_level    : str ="DEBUG"
-
+    environment: str = "local"  # Fixed typo here
+    database_url: str = "postgresql+psycopg://foreman:foreman@db:5432/foreman"
+    log_level: str = "DEBUG"
 
     model_config = SettingsConfigDict(
-        env_file=".env",env_file_encoding="utf-8"
+        env_file=".env", env_file_encoding="utf-8"
     )
 
-    settings = Settings()
+# FIXED: Un-indented this so it is OUTSIDE the class
+settings = Settings()
 
-app = FastAPI (
+# 2. Initialize the FastAPI app
+app = FastAPI(
     title="Foreman AI API",
     description="API for Foreman AI",
     version="0.1.0",
@@ -49,11 +51,12 @@ async def lifespan(app: FastAPI):
 # Attach the lifespan to the app
 app.router.lifespan_context = lifespan
 
-app.get("/health", tags=["Monitoring"])
+# 4. Health Check: FIXED the missing '@' decorator and dictionary syntax
+@app.get("/health", tags=["Monitoring"])
 async def health_check():
-    return {"Status":"Ohk"}
+    return {"status": "ok"}
 
-app.get("/ready", tags=["Monitoring"])
+# 5. Readiness Check: FIXED the missing '@' decorator and dictionary syntax
+@app.get("/ready", tags=["Monitoring"])
 async def readiness_check():
-    return {"status","Ohk"}
-
+    return {"status": "ready"}

@@ -1,0 +1,53 @@
+version: '3.8'
+
+services:
+  # ── Service 1: The Database ──
+  db:
+    # Use the official pgvector image (Postgres 16 with vector extension pre-installed)
+    image: pgvector/pgvector:pg16
+    container_name: foreman_db
+    restart: always
+    environment:
+      # These variables are read from your local .env file
+      POSTGRES_USER: ${POSTGRES_USER:-foreman}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-foreman_password}
+      POSTGRES_DB: ${POSTGRES_DB:-foreman}
+    ports:
+      # Map host port 5432 to container port 5432 (so your local app can reach it)
+      - "5432:5432"
+    volumes:
+      # Persist database data even if the container restarts
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      # Docker will run this command to check if Postgres is truly ready
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-foreman} -d ${POSTGRES_DB:-foreman}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ── Service 2: The FastAPI App ──
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: foreman_app
+    restart: always
+    depends_on:
+      # Wait for the 'db' service to pass its healthcheck before starting the app
+      db:
+        condition: service_healthy
+    environment:
+      # Pass environment variables to the app
+      ENVIRONMENT: local
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-foreman}:${POSTGRES_PASSWORD:-foreman_password}@db:5432/${POSTGRES_DB:-foreman}
+      LOG_LEVEL: DEBUG
+    ports:
+      # Map host port 8000 to container port 8000
+      - "8000:8000"
+    # Dev-only: Mount the local 'app' folder so code changes reflect without rebuilding
+    # (In production, this volume mount is omitted)
+    volumes:
+      - ./app:/app/app
+
+volumes:
+  postgres_data: # Named volume for database persistence
