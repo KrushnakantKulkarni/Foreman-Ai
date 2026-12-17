@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main, testing]
+  pull_request:
+    branches: [main, testing]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    env:
+      DATABASE_URL: postgresql+psycopg://foreman:foreman_password@localhost:5432/foreman_test
+      TEST_DATABASE_URL: postgresql+psycopg://foreman:foreman_password@localhost:5432/foreman_test
+      SECRET_KEY: ci-only-dummy-secret-key-not-for-production
+      LOG_LEVEL: INFO
+
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: foreman
+          POSTGRES_PASSWORD: foreman_password
+          POSTGRES_DB: foreman_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Enable pgvector
+        run: docker exec ${{ job.services.postgres.id }} psql -U foreman -d foreman_test -c "CREATE EXTENSION IF NOT EXISTS vector;"
+
+      - name: Run Alembic Migrations
+        run: uv run alembic upgrade head
+
+      - name: Run Pytest
+        run: uv run pytest tests/ -v
