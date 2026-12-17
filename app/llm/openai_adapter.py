@@ -103,7 +103,8 @@ class OpenAIAdapter:
             )
         
         return LLMResponse(
-            content=content,
-            model=response.model,
-            usage=usage,
+        content=content,
+        model=response.model,
+        usage=usage,
+        provider="openai",
         )

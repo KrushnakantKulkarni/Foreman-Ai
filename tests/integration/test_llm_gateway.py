@@ -119,6 +119,7 @@ async def test_02_response_includes_model_name(adapter, mock_openai):
     mock_openai.chat.completions.create.return_value = make_mock_response(model="gpt-4-turbo")
     response = await adapter.chat(make_request())
     assert response.model == "gpt-4-turbo"
+    assert response.provider == "openai"
 
 
 @pytest.mark.asyncio
@@ -450,3 +451,33 @@ async def test_30_messages_are_serialized_correctly(adapter, mock_openai):
         {"role": "user", "content": "How are you?"},
     ]
     assert call_kwargs["messages"] == expected
+
+
+@pytest.mark.asyncio
+async def test_anthropic_response_provider():
+    from app.llm.anthropic_adapter import AnthropicAdapter
+
+    with patch("app.llm.anthropic_adapter.AsyncAnthropic") as MockClient:
+        client = MockClient.return_value
+        client.messages.create = AsyncMock(
+            return_value=MagicMock(
+                content=[MagicMock(text="Hello from Anthropic")],
+                model="claude-3-sonnet",
+                usage=MagicMock(
+                    input_tokens=100,
+                    output_tokens=50,
+                ),
+            )
+        )
+
+        adapter = AnthropicAdapter(api_key="test-key")
+        response = await adapter.chat(
+            make_request(model="claude-3-sonnet")
+        )
+
+        assert response.provider == "anthropic"
+        assert response.model == "claude-3-sonnet"
+        assert response.content == "Hello from Anthropic"
+        assert response.usage.total_tokens == 150
+
+        client.messages.create.assert_awaited_once()

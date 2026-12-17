@@ -35,6 +35,7 @@ class LLMResponse(BaseModel):
     content: str
     model: str
     usage: Usage
+    provider: str | None = None
 
 
 class LLMError(Exception):
