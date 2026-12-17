@@ -9,6 +9,10 @@ RUN pip install --no-cache-dir uv && \
 
 COPY app/ ./app/
 
+# ADD THESE TWO LINES:
+COPY alembic/ ./alembic/
+COPY alembic.ini ./alembic.ini
+
 RUN useradd --create-home --shell /bin/bash appuser && \
     chown -R appuser:appuser /app
 
