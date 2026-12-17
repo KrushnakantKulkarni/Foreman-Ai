@@ -1,0 +1,15 @@
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+class Settings(BaseSettings):
+    environment: str = "local"
+    database_url: str = "postgresql+psycopg://foreman:foreman@db:5432/foreman"
+    log_level: str = "DEBUG"
+    SECRET_KEY: str  # No default — must be set in .env; app will fail to start if missing
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+settings = Settings()

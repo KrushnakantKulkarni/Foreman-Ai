@@ -15,7 +15,6 @@ build/
 
 # uv specific
 .uv/
-uv.lock
 
 # IDE / Editor
 .vscode/
@@ -42,3 +41,12 @@ htmlcov/
 
 # Docker / Compose (optional local overrides)
 docker-compose.override.yml
+
+# Private engineering documentation and AI configuration
+/engineering/
+/.commandcode/
+/Work-files/
+/PROJECT_STRUCTURE.md
+/WORK_PROGRESS_REPORT.md
+/CLAUDE.md
+/PROJECT_CARD.md

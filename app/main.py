@@ -1,30 +1,16 @@
 import uuid
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request, Response
+
 import structlog
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from fastapi import FastAPI
 
-# 1. Configuration: Safely read environment variables
-class Settings(BaseSettings):
-    environment: str = "local"  # Fixed typo here
-    database_url: str = "postgresql+psycopg://foreman:foreman@db:5432/foreman"
-    log_level: str = "DEBUG"
+from app.api.middleware import csrf_middleware
+from app.api.routes import auth
+from app.core.config import settings
+from fastapi import FastAPI, HTTPException
+from app.api.routes import agents as agents_router
 
-    model_config = SettingsConfigDict(
-        env_file=".env", env_file_encoding="utf-8"
-    )
-
-# FIXED: Un-indented this so it is OUTSIDE the class
-settings = Settings()
-
-# 2. Initialize the FastAPI app
-app = FastAPI(
-    title="Foreman AI API",
-    description="API for Foreman AI",
-    version="0.1.0",
-)
-
-# 3. Lifespan: Runs when the app starts and stops
+# 1. Lifespan: Runs when the app starts and stops
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Configure structlog for JSON output
@@ -48,15 +34,42 @@ async def lifespan(app: FastAPI):
     
     logger.info("app_shutting_down")
 
-# Attach the lifespan to the app
-app.router.lifespan_context = lifespan
 
-# 4. Health Check: FIXED the missing '@' decorator and dictionary syntax
+# 2. Initialize the FastAPI app
+app = FastAPI(
+    title="Foreman AI API",
+    description="API for Foreman AI",
+    version="0.1.0",
+    lifespan=lifespan,  # Modern FastAPI way to attach lifespan
+)
+
+# 3. Register routes and middleware (MUST happen AFTER app is created)
+app.include_router(auth.router)
+app.include_router(agents_router.router)
+app.middleware("http")(csrf_middleware)
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request, exc):
+    """Blueprint §8.3: return error codes at the top level, not wrapped in 'detail'."""
+    from fastapi.responses import JSONResponse
+    if isinstance(exc.detail, dict):
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=exc.detail,
+            headers=exc.headers,
+        )
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail},
+        headers=exc.headers,
+    )
+
+# 4. Health Check
 @app.get("/health", tags=["Monitoring"])
 async def health_check():
     return {"status": "ok"}
 
-# 5. Readiness Check: FIXED the missing '@' decorator and dictionary syntax
+
+# 5. Readiness Check
 @app.get("/ready", tags=["Monitoring"])
 async def readiness_check():
     return {"status": "ready"}
