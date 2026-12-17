@@ -12,6 +12,7 @@ engine = create_async_engine(
     pool_size=5,
     max_overflow=5,
     echo=settings.log_level == "DEBUG",
+    hide_parameters=True,
 )
 
 # Session factory — produces AsyncSession instances bound to the engine.

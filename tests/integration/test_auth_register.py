@@ -50,3 +50,19 @@ async def test_register_password_length(
     user = result.scalar_one_or_none()
 
     assert (user is not None) == (expected_status == 201)
+
+
+@pytest.mark.asyncio
+async def test_register_validation_does_not_expose_password(client):
+    password = "Secret123"
+
+    response = await client.post(
+        "/auth/register",
+        json={
+            "email": "security@example.com",
+            "password": password,
+        },
+    )
+
+    assert response.status_code == 422
+    assert password not in response.text

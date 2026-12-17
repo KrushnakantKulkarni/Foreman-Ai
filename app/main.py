@@ -1,6 +1,7 @@
 import uuid
 from contextlib import asynccontextmanager
-
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 import structlog
 from fastapi import FastAPI
 
@@ -62,7 +63,21 @@ async def http_exception_handler(request, exc):
         content={"detail": exc.detail},
         headers=exc.headers,
     )
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request, exc):
+    errors = [
+        {
+            "type": error["type"],
+            "loc": error["loc"],
+            "msg": error["msg"],
+        }
+        for error in exc.errors()
+    ]
 
+    return JSONResponse(
+        status_code=422,
+        content={"detail": errors},
+    )
 # 4. Health Check
 @app.get("/health", tags=["Monitoring"])
 async def health_check():
