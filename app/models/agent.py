@@ -4,14 +4,10 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
-# Keep this inline initially so validation and the CRUD contract stay together.
-# If multiple features consume the registry, move it to app/core/constants.py
-# or a dedicated app/core/tools.py module.
-ALLOWED_TOOLS: set[str] = {
-    "web_search",
-    "calculator",
-    "code_interpreter",
-}
+from app.tools.registry import TOOL_REGISTRY
+
+
+ALLOWED_TOOLS = frozenset(TOOL_REGISTRY)
 
 
 def _validate_allowed_tools(
