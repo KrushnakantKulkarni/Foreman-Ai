@@ -7,7 +7,11 @@ from langchain_core.messages import (
     ToolMessage,
 )
 
-from app.agents.state import AgentState
+from app.agents.state import (
+    AgentState,
+    IterationLimitError,
+    MAX_ITERATIONS,
+)
 from app.llm.gateway import LLMGateway
 from app.llm.models import LLMRequest, Message
 from app.tools.registry import ToolExecutionError, ToolExecutor
@@ -19,6 +23,14 @@ async def agent_node(
     model: str | None,
 ) -> dict:
     """Call the LLM and return its answer or tool proposals."""
+
+    iteration_count = state.get("iteration_count", 0)
+
+    if type(iteration_count) is not int or iteration_count < 0:
+        raise IterationLimitError("Invalid iteration count")
+
+    if iteration_count >= MAX_ITERATIONS:
+        raise IterationLimitError("Agent iteration limit reached")
 
     history = state.get("messages", [])
 
@@ -69,7 +81,10 @@ async def agent_node(
         ],
     )
 
-    return {"messages": [answer]}
+    return {
+        "messages": [answer],
+        "iteration_count": iteration_count + 1,
+    }
 
 
 
