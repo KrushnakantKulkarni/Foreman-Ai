@@ -1,8 +1,19 @@
 from langgraph.graph import END, START, StateGraph
 
 from app.agents.nodes import agent_node
+from app.agents.routing import route_agent
 from app.agents.state import AgentState
 from app.llm.gateway import LLMGateway
+
+
+async def tool_node(state: AgentState) -> dict:
+    """Routing placeholder; tool execution is not implemented."""
+    return {"messages": []}
+
+
+async def approval_node(state: AgentState) -> dict:
+    """Routing placeholder; approval is not implemented."""
+    return {"messages": []}
 
 
 def build_agent_graph(
@@ -15,8 +26,23 @@ def build_agent_graph(
         return await agent_node(state, gateway, model)
 
     graph.add_node("agent", run_agent)
+    graph.add_node("tool", tool_node)
+    graph.add_node("approval", approval_node)
+
     graph.add_edge(START, "agent")
-    graph.add_edge("agent", END)
+
+    graph.add_conditional_edges(
+        "agent",
+        route_agent,
+        {
+            END: END,
+            "tool": "tool",
+            "approval": "approval",
+        },
+    )
+
+    graph.add_edge("tool", END)
+    graph.add_edge("approval", END)
 
     return graph
 
