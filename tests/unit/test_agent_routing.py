@@ -3,7 +3,7 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END
 
@@ -11,7 +11,7 @@ from app.agents.graph import compile_agent_graph
 from app.agents.routing import route_agent
 from app.llm.gateway import LLMGateway
 from app.llm.models import LLMResponse, ToolCall, Usage
-from app.tools.registry import ToolExecutionError
+from app.tools.registry import ToolExecutionError, ToolExecutor
 
 
 def make_call(name, call_id="call-1"):
@@ -210,7 +210,7 @@ async def test_compiled_graph_executes_correct_branch(
             ToolCall(
                 id=f"call-{index}",
                 name=name,
-                arguments={},
+                arguments={"query": "Python"} if name == "search_knowledge_base" else {},
             )
             for index, name in enumerate(names)
         ],
@@ -220,6 +220,10 @@ async def test_compiled_graph_executes_correct_branch(
         InMemorySaver(),
         gateway=gateway,
         model="mock-model",
+        executor=ToolExecutor(
+            ["search_knowledge_base"],
+            knowledge_search=AsyncMock(return_value=["document"]),
+        ),
     )
 
     config = {
@@ -243,9 +247,18 @@ async def test_compiled_graph_executes_correct_branch(
     snapshot = await graph.aget_state(config)
 
     assert snapshot.next == ()
-    assert len(snapshot.values["messages"]) == 2
-    assert snapshot.values["messages"][-1].content == "Mock answer"
+    messages = snapshot.values["messages"]
+    tool_executed = "tool" in expected_nodes
+
+    assert len(messages) == (3 if tool_executed else 2)
+    assert messages[1].content == "Mock answer"
+
     assert [
         call["name"]
-        for call in snapshot.values["messages"][-1].tool_calls
+        for call in messages[1].tool_calls
     ] == names
+
+    if tool_executed:
+        assert isinstance(messages[-1], ToolMessage)
+        assert messages[-1].status == "success"
+        assert messages[-1].tool_call_id == "call-0"

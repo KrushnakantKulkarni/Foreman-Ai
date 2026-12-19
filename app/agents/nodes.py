@@ -1,12 +1,16 @@
+import json
+
 from langchain_core.messages import (
     AIMessage,
     HumanMessage,
     SystemMessage,
+    ToolMessage,
 )
 
 from app.agents.state import AgentState
 from app.llm.gateway import LLMGateway
 from app.llm.models import LLMRequest, Message
+from app.tools.registry import ToolExecutionError, ToolExecutor
 
 
 async def agent_node(
@@ -66,3 +70,77 @@ async def agent_node(
     )
 
     return {"messages": [answer]}
+
+
+
+async def tool_node(
+    state: AgentState,
+    executor: ToolExecutor | None,
+) -> dict:
+    """Execute permitted tool proposals and return correlated results."""
+
+    if executor is None:
+        raise ToolExecutionError("Tool executor is not configured")
+
+    messages = state.get("messages", [])
+
+    if not messages or not isinstance(messages[-1], AIMessage):
+        raise ToolExecutionError("Expected assistant message")
+
+    last_message = messages[-1]
+
+    if last_message.invalid_tool_calls:
+        raise ToolExecutionError("Invalid tool calls")
+
+    seen_ids = set()
+
+    for call in last_message.tool_calls:
+        call_id = call.get("id")
+
+        if not isinstance(call_id, str) or not call_id.strip():
+            raise ToolExecutionError("Missing tool call ID")
+
+        if call_id in seen_ids:
+            raise ToolExecutionError("Duplicate tool call ID")
+
+        seen_ids.add(call_id)
+
+    results = []
+
+    for call in last_message.tool_calls:
+        name = call["name"]
+        arguments = call["args"]
+
+        try:
+            if not isinstance(name, str) or not name.strip():
+                raise ToolExecutionError("Invalid tool name")
+
+            if not isinstance(arguments, dict):
+                raise ToolExecutionError("Invalid tool arguments")
+
+            result = await executor.execute(name, arguments)
+
+            payload = {
+                "status": "success",
+                "result": result,
+            }
+            status = "success"
+
+        except ToolExecutionError as exc:
+            payload = {
+                "status": "refused",
+                "code": "tool_execution_refused",
+                "reason": str(exc),
+            }
+            status = "error"
+
+        results.append(
+            ToolMessage(
+                content=json.dumps(payload),
+                tool_call_id=call["id"],
+                name=name,
+                status=status,
+            )
+        )
+
+    return {"messages": results}
