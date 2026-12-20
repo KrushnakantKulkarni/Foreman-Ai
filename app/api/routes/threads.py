@@ -1,6 +1,7 @@
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,6 +13,7 @@ from app.core.config import settings
 from app.db.repository import AgentRepository, ThreadRepository
 from app.db.session import get_session
 from app.llm.openai_adapter import OpenAIAdapter
+from app.tools.rag_tool import RAGTool
 from app.tools.registry import ToolExecutor
 
 
@@ -82,12 +84,26 @@ async def invoke(
             api_key=settings.openai_api_key,
         )
 
+        async def knowledge_search(query: str):
+            rag = RAGTool(api_key=settings.openai_api_key)
+
+            chunks = await rag.search_documents(
+                query=query,
+                user_id=current_user,
+                session=session,
+            )
+
+            return jsonable_encoder(chunks)
+
         def graph_factory(allowed_tools):
             return compile_agent_graph(
                 checkpointer.saver,
                 gateway=gateway,
                 model=settings.llm_model,
-                executor=ToolExecutor(allowed_tools),
+                executor=ToolExecutor(
+                    allowed_tools,
+                    knowledge_search=knowledge_search,
+                ),
             )
 
         return await invoke_thread(
