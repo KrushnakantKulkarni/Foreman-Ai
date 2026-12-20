@@ -1,4 +1,4 @@
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.encoders import jsonable_encoder
@@ -14,6 +14,7 @@ from app.db.repository import AgentRepository, ThreadRepository
 from app.db.session import get_session
 from app.llm.openai_adapter import OpenAIAdapter
 from app.tools.rag_tool import RAGTool
+from app.tools.audit import execute_audited
 from app.tools.registry import ToolExecutor
 
 
@@ -84,7 +85,9 @@ async def invoke(
             api_key=settings.openai_api_key,
         )
 
-        async def knowledge_search(query: str):
+        run_id = uuid4()
+
+        async def search_handler(query: str):
             rag = RAGTool(api_key=settings.openai_api_key)
 
             chunks = await rag.search_documents(
@@ -94,6 +97,16 @@ async def invoke(
             )
 
             return jsonable_encoder(chunks)
+
+        async def knowledge_search(query: str):
+            return await execute_audited(
+                tool_name="search_knowledge_base",
+                handler=search_handler,
+                arguments={"query": query},
+                user_id=current_user,
+                thread_id=thread_id,
+                run_id=run_id,
+            )
 
         def graph_factory(allowed_tools):
             return compile_agent_graph(
@@ -112,6 +125,7 @@ async def invoke(
             user_id=current_user,
             message=payload.message,
             graph_factory=graph_factory,
+            run_id=run_id,
         )
 
     finally:

@@ -9,6 +9,9 @@ class Settings(BaseSettings):
     openai_api_key: str | None = None
     llm_model: str | None = None
 
+    audit_enabled: bool = False
+    audit_data_dir: str = "~/.foreman/audit"
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

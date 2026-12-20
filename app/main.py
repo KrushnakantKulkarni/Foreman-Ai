@@ -8,6 +8,7 @@ from fastapi import FastAPI
 from app.api.middleware import csrf_middleware
 from app.api.routes import auth
 from app.core.config import settings
+from app.tools.audit import initialize_audit
 from fastapi import FastAPI, HTTPException
 from app.api.routes import agents as agents_router
 from app.api.routes import threads as threads_router
@@ -32,6 +33,8 @@ async def lifespan(app: FastAPI):
     logger = structlog.get_logger()
     logger.info("app_starting", environment=settings.environment)
     
+    initialize_audit()
+
     yield  # The app runs while paused here
     
     logger.info("app_shutting_down")

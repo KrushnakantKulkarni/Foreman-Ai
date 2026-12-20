@@ -11,6 +11,7 @@ from app.db.repository import (
     ThreadRepository,
 )
 from app.tools.registry import ToolExecutionError, get_tool
+from app.tools.audit import execute_audited
 
 
 thread_repo = ThreadRepository()
@@ -26,6 +27,7 @@ async def invoke_thread(
     message: str,
     graph=None,
     graph_factory=None,
+    run_id: UUID | None = None,
 ) -> dict:
     """Acquire an owned thread and run its configured graph."""
 
@@ -61,7 +63,7 @@ async def invoke_thread(
     if graph_factory is not None:
         graph = graph_factory(allowed_tools)
 
-    run_id = uuid4()
+    run_id = run_id or uuid4()
 
     acquired = await thread_repo.acquire(
         session,
@@ -405,7 +407,15 @@ async def resume_thread(
             for approval_id, (handler, arguments) in zip(
                 expected_ids, prepared, strict=True
             ):
-                result = await handler(**arguments)
+                result = await execute_audited(
+                    tool_name="send_email",
+                    handler=handler,
+                    arguments=arguments,
+                    user_id=user_id,
+                    thread_id=thread_id,
+                    run_id=run_id,
+                    approval_id=approval_id,
+                )
 
                 await approval_repo.complete_execution(
                     session,
