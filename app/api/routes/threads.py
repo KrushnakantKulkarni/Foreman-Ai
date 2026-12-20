@@ -100,3 +100,56 @@ async def invoke(
 
     finally:
         await checkpointer.close()
+
+class ResumeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: UUID
+    approval_ids: list[UUID] = Field(min_length=1)
+    decision: bool = Field(strict=True)
+
+
+@router.post("/{thread_id}/resume")
+async def resume_agent_thread(
+    thread_id: UUID,
+    request: ResumeRequest,
+    user_id: UUID = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    from app.agents.execution import resume_thread
+
+    thread = await ThreadRepository().get_by_id(
+        session,
+        id=thread_id,
+        user_id=user_id,
+    )
+
+    if thread is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "thread_not_found"},
+        )
+
+    await session.rollback()
+
+    checkpointer = get_checkpointer()
+
+    try:
+        await checkpointer.setup()
+
+        graph = compile_agent_graph(
+            checkpointer.saver,
+        )
+
+        return await resume_thread(
+            session,
+            thread_id=thread_id,
+            user_id=user_id,
+            run_id=request.run_id,
+            approval_ids=request.approval_ids,
+            decision=request.decision,
+            graph=graph,
+        )
+
+    finally:
+        await checkpointer.close()

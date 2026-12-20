@@ -616,7 +616,15 @@ async def interrupted_thread(
             assert result["status"] == "waiting_approval"
             assert len(result["approval_ids"]) == 1
 
-        yield graph, executor
+        identity = {
+            "run_id": uuid.UUID(result["run_id"]),
+            "approval_ids": [
+                uuid.UUID(value)
+                for value in result["approval_ids"]
+            ],
+        }
+
+        yield graph, executor, identity
 
     finally:
         await checkpointer.close()
@@ -634,11 +642,12 @@ async def test_authorized_resume(
     from app.agents.execution import resume_thread
 
     user_id, thread_id = owned_thread
-    graph, executor = interrupted_thread
+    graph, executor, identity = interrupted_thread
 
     async with setup_and_teardown_db() as session:
         result = await resume_thread(
             session,
+            **identity,
             thread_id=thread_id,
             user_id=user_id,
             decision=decision,
@@ -662,7 +671,9 @@ async def test_authorized_resume(
             "approved" if decision else "rejected"
         )
         assert approval.decided_at is not None
-        assert approval.executed_at is None
+        assert (approval.executed_at is not None) is decision
+        assert (approval.execution_started_at is not None) is decision
+        assert approval.run_id == identity["run_id"]
 
         thread = await session.get(Thread, thread_id)
         assert thread.status == "idle"
@@ -671,7 +682,14 @@ async def test_authorized_resume(
             ToolCall,
             approval.tool_call_id,
         )
-        assert call.result is None
+        if decision:
+            assert call.result == {
+                "status": "mocked",
+                "to": call.arguments["to"],
+                "subject": call.arguments["subject"],
+            }
+        else:
+            assert call.result is None
 
     snapshot = await graph.aget_state({
         "configurable": {"thread_id": str(thread_id)}
@@ -693,6 +711,12 @@ async def test_authorized_resume(
         ("foreign_owner", 404),
         ("modified_arguments", 409),
         ("revoked_permission", 409),
+        ("stale_run", 409),
+        ("wrong_approval", 409),
+        ("duplicate_approval_ids", 409),
+        ("legacy_approval", 409),
+        ("approval_run_mismatch", 409),
+
     ],
 )
 async def test_resume_security_rejection(
@@ -707,7 +731,7 @@ async def test_resume_security_rejection(
     from app.agents.execution import resume_thread
 
     user_id, thread_id = owned_thread
-    graph, executor = interrupted_thread
+    graph, executor, identity = interrupted_thread
 
     async with setup_and_teardown_db() as session:
         approval = await session.scalar(
@@ -738,7 +762,24 @@ async def test_resume_security_rejection(
             agent = await session.get(Agent, thread.agent_id)
             agent.allowed_tools = []
 
+        elif scenario == "legacy_approval":
+            approval.run_id = None
+
+        elif scenario == "approval_run_mismatch":
+            approval.run_id = uuid.uuid4()
+
         await session.commit()
+
+    identity = dict(identity)
+
+    if scenario == "stale_run":
+        identity["run_id"] = uuid.uuid4()
+
+    elif scenario == "wrong_approval":
+        identity["approval_ids"] = [uuid.uuid4()]
+
+    elif scenario == "duplicate_approval_ids":
+        identity["approval_ids"] = identity["approval_ids"] * 2
 
     requesting_user = (
         uuid.uuid4()
@@ -750,6 +791,7 @@ async def test_resume_security_rejection(
         with pytest.raises(HTTPException) as exc:
             await resume_thread(
                 session,
+                **identity,
                 thread_id=thread_id,
                 user_id=requesting_user,
                 decision=True,
@@ -772,6 +814,10 @@ async def test_resume_security_rejection(
         assert approval.status == "pending"
         assert approval.decided_at is None
         assert approval.executed_at is None
+        assert approval.execution_started_at is None
+
+        call = await session.get(ToolCall, approval.tool_call_id)
+        assert call.result is None
 
     snapshot = await graph.aget_state({
         "configurable": {"thread_id": str(thread_id)}
@@ -794,11 +840,12 @@ async def test_duplicate_resume_is_rejected(
     from app.agents.execution import resume_thread
 
     user_id, thread_id = owned_thread
-    graph, executor = interrupted_thread
+    graph, executor, identity = interrupted_thread
 
     async with setup_and_teardown_db() as session:
         await resume_thread(
             session,
+            **identity,
             thread_id=thread_id,
             user_id=user_id,
             decision=True,
@@ -809,6 +856,7 @@ async def test_duplicate_resume_is_rejected(
         with pytest.raises(HTTPException) as exc:
             await resume_thread(
                 session,
+                **identity,
                 thread_id=thread_id,
                 user_id=user_id,
                 decision=False,
@@ -826,7 +874,8 @@ async def test_duplicate_resume_is_rejected(
         )
 
         assert approval.status == "approved"
-        assert approval.executed_at is None
+        assert approval.executed_at is not None
+        assert approval.execution_started_at is not None
 
         thread = await session.get(Thread, thread_id)
         assert thread.status == "idle"
@@ -845,13 +894,14 @@ async def test_concurrent_resume(
     from app.agents.execution import resume_thread
 
     user_id, thread_id = owned_thread
-    graph, executor = interrupted_thread
+    graph, executor, identity = interrupted_thread
 
     async def attempt(decision):
         async with setup_and_teardown_db() as session:
             try:
                 result = await resume_thread(
                     session,
+                    **identity,
                     thread_id=thread_id,
                     user_id=user_id,
                     decision=decision,
@@ -895,7 +945,10 @@ async def test_concurrent_resume(
             "approved" if winning_decision else "rejected"
         )
         assert approval.decided_at is not None
-        assert approval.executed_at is None
+        assert (approval.executed_at is not None) is winning_decision
+        assert (
+            approval.execution_started_at is not None
+        ) is winning_decision
 
     snapshot = await graph.aget_state({
         "configurable": {"thread_id": str(thread_id)}
@@ -940,3 +993,441 @@ async def test_graph_factory_uses_current_permissions(
 
     graph_factory.assert_called_once_with(frozenset())
     graph.ainvoke.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", [True, False])
+async def test_sensitive_handler_execution_count(
+    setup_and_teardown_db,
+    owned_thread,
+    interrupted_thread,
+    gateway,
+    monkeypatch,
+    decision,
+):
+    from dataclasses import replace
+    from app.agents import execution
+
+    user_id, thread_id = owned_thread
+    graph, executor, identity = interrupted_thread
+
+    original_get_tool = execution.get_tool
+    original_tool = original_get_tool("send_email")
+    handler = AsyncMock(wraps=original_tool.handler)
+
+    def get_test_tool(name):
+        tool = original_get_tool(name)
+        if name == "send_email":
+            return replace(tool, handler=handler)
+        return tool
+
+    monkeypatch.setattr(execution, "get_tool", get_test_tool)
+
+    async with setup_and_teardown_db() as session:
+        await execution.resume_thread(
+            session,
+            **identity,
+            thread_id=thread_id,
+            user_id=user_id,
+            decision=decision,
+            graph=graph,
+        )
+
+    async with setup_and_teardown_db() as session:
+        with pytest.raises(HTTPException) as exc:
+            await execution.resume_thread(
+                session,
+                **identity,
+                thread_id=thread_id,
+                user_id=user_id,
+                decision=decision,
+                graph=graph,
+            )
+
+        assert exc.value.status_code == 409
+
+        approval = await session.get(
+            Approval, identity["approval_ids"][0]
+        )
+
+        call = await session.get(
+            ToolCall, approval.tool_call_id
+        )
+
+        if decision:
+            handler.assert_awaited_once_with(**call.arguments)
+            assert approval.executed_at is not None
+            assert call.result is not None
+        else:
+            handler.assert_not_awaited()
+            assert approval.execution_started_at is None
+            assert approval.executed_at is None
+            assert call.result is None
+
+    gateway.chat.assert_awaited_once()
+    executor.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_failed_handler_is_not_reexecuted(
+    setup_and_teardown_db,
+    owned_thread,
+    interrupted_thread,
+    gateway,
+    monkeypatch,
+):
+    from dataclasses import replace
+    from app.agents import execution
+
+    user_id, thread_id = owned_thread
+    graph, executor, identity = interrupted_thread
+
+    original_get_tool = execution.get_tool
+
+    async def failing_handler(**arguments):
+        async with setup_and_teardown_db() as session:
+            approval = await session.get(
+                Approval, identity["approval_ids"][0]
+            )
+
+            assert approval.status == "approved"
+            assert approval.execution_started_at is not None
+            assert approval.executed_at is None
+
+        raise RuntimeError("Simulated uncertain execution")
+
+    handler = AsyncMock(side_effect=failing_handler)
+
+    def get_test_tool(name):
+        tool = original_get_tool(name)
+        if name == "send_email":
+            return replace(tool, handler=handler)
+        return tool
+
+    monkeypatch.setattr(execution, "get_tool", get_test_tool)
+
+    async with setup_and_teardown_db() as session:
+        with pytest.raises(
+            RuntimeError,
+            match="Simulated uncertain execution",
+        ):
+            await execution.resume_thread(
+                session,
+                **identity,
+                thread_id=thread_id,
+                user_id=user_id,
+                decision=True,
+                graph=graph,
+            )
+
+    async with setup_and_teardown_db() as session:
+        with pytest.raises(HTTPException) as exc:
+            await execution.resume_thread(
+                session,
+                **identity,
+                thread_id=thread_id,
+                user_id=user_id,
+                decision=True,
+                graph=graph,
+            )
+
+        assert exc.value.status_code == 409
+
+        approval = await session.get(
+            Approval, identity["approval_ids"][0]
+        )
+
+        thread = await session.get(Thread, thread_id)
+
+        call = await session.get(
+            ToolCall, approval.tool_call_id
+        )
+
+        assert approval.status == "approved"
+        assert approval.execution_started_at is not None
+        assert approval.executed_at is None
+        assert call.result is None
+        assert thread.status == "running"
+
+    handler.assert_awaited_once()
+    gateway.chat.assert_awaited_once()
+    executor.execute.assert_not_awaited()
+
+    snapshot = await graph.aget_state({
+        "configurable": {"thread_id": str(thread_id)}
+    })
+
+    assert snapshot.next == ("approval",)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", [True, False])
+async def test_resume_http_success(
+    client,
+    owned_thread,
+    interrupted_thread,
+    gateway,
+    monkeypatch,
+    decision,
+):
+    from app.main import app
+    from app.api.deps import get_current_user
+    from app.core.config import settings
+    from app.db.session import AsyncSessionLocal
+
+    user_id, thread_id = owned_thread
+    graph, executor, identity = interrupted_thread
+
+    monkeypatch.setattr(settings, "openai_api_key", None)
+    monkeypatch.setattr(settings, "llm_model", None)
+
+    payload = {
+        "run_id": str(identity["run_id"]),
+        "approval_ids": [
+            str(value) for value in identity["approval_ids"]
+        ],
+        "decision": decision,
+    }
+
+    app.dependency_overrides[get_current_user] = lambda: user_id
+
+    try:
+        response = await client.post(
+            f"/threads/{thread_id}/resume",
+            json=payload,
+        )
+
+        assert response.status_code == 200
+        assert response.json() == {
+            "thread_id": str(thread_id),
+            "status": "idle",
+            "approval_decision": decision,
+        }
+
+        duplicate = await client.post(
+            f"/threads/{thread_id}/resume",
+            json=payload,
+        )
+
+        assert duplicate.status_code == 409
+
+        async with AsyncSessionLocal() as session:
+            approval = await session.get(
+                Approval, identity["approval_ids"][0]
+            )
+
+            assert approval.status == (
+                "approved" if decision else "rejected"
+            )
+
+            assert (approval.executed_at is not None) is decision
+
+            call = await session.get(
+                ToolCall, approval.tool_call_id
+            )
+
+            assert (call.result is not None) is decision
+
+            thread = await session.get(Thread, thread_id)
+            assert thread.status == "idle"
+
+        gateway.chat.assert_awaited_once()
+        executor.execute.assert_not_awaited()
+
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario, expected_status",
+    [
+        ("unauthenticated", 401),
+        ("foreign_owner", 404),
+        ("client_arguments", 422),
+        ("client_user_id", 422),
+        ("invalid_decision", 422),
+        ("stale_run", 409),
+        ("wrong_approval", 409),
+    ],
+)
+async def test_resume_http_security(
+    client,
+    owned_thread,
+    interrupted_thread,
+    gateway,
+    scenario,
+    expected_status,
+):
+    from app.main import app
+    from app.api.deps import get_current_user
+    from app.db.session import AsyncSessionLocal
+
+    user_id, thread_id = owned_thread
+    graph, executor, identity = interrupted_thread
+
+    payload = {
+        "run_id": str(identity["run_id"]),
+        "approval_ids": [
+            str(value) for value in identity["approval_ids"]
+        ],
+        "decision": True,
+    }
+
+    if scenario != "unauthenticated":
+        requesting_user = (
+            uuid.uuid4()
+            if scenario == "foreign_owner"
+            else user_id
+        )
+
+        app.dependency_overrides[get_current_user] = (
+            lambda: requesting_user
+        )
+
+    if scenario == "client_arguments":
+        payload["arguments"] = {"to": "modified@example.test"}
+
+    elif scenario == "client_user_id":
+        payload["user_id"] = str(uuid.uuid4())
+
+    elif scenario == "invalid_decision":
+        payload["decision"] = "true"
+
+    elif scenario == "stale_run":
+        payload["run_id"] = str(uuid.uuid4())
+
+    elif scenario == "wrong_approval":
+        payload["approval_ids"] = [str(uuid.uuid4())]
+
+    try:
+        response = await client.post(
+            f"/threads/{thread_id}/resume",
+            json=payload,
+        )
+
+        assert response.status_code == expected_status
+
+        async with AsyncSessionLocal() as session:
+            approval = await session.get(
+                Approval, identity["approval_ids"][0]
+            )
+
+            assert approval.status == "pending"
+            assert approval.decided_at is None
+            assert approval.execution_started_at is None
+            assert approval.executed_at is None
+
+            call = await session.get(
+                ToolCall, approval.tool_call_id
+            )
+
+            assert call.result is None
+
+            thread = await session.get(Thread, thread_id)
+            assert thread.status == "waiting_approval"
+
+        gateway.chat.assert_awaited_once()
+        executor.execute.assert_not_awaited()
+
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "modified_arguments",
+        "duplicate_proposal",
+        "different_interrupt",
+        "run_mismatch",
+        "incomplete_batch",
+    ],
+)
+async def test_approval_rejects_invalid_replay(
+    setup_and_teardown_db,
+    owned_thread,
+    proposal,
+    scenario,
+):
+    from copy import deepcopy
+
+    user_id, thread_id = owned_thread
+    original = deepcopy(proposal)
+
+    if scenario == "incomplete_batch":
+        extra = deepcopy(original[0])
+        extra["id"] = "second-proposal"
+        original.append(extra)
+
+    async with setup_and_teardown_db() as session:
+        assert await thread_repo.acquire(
+            session,
+            id=thread_id,
+            user_id=user_id,
+        )
+        await session.commit()
+
+        approval_ids = await approval_repo.record_interruption(
+            session,
+            thread_id=thread_id,
+            user_id=user_id,
+            interrupt_id="replay-security",
+            tool_calls=original,
+        )
+        await session.commit()
+
+        replay = deepcopy(original)
+        interrupt_id = "replay-security"
+
+        if scenario == "modified_arguments":
+            replay[0]["arguments"]["body"] = "Modified body"
+
+        elif scenario == "duplicate_proposal":
+            replay.append(deepcopy(replay[0]))
+
+        elif scenario == "different_interrupt":
+            interrupt_id = "different-interruption"
+
+        elif scenario == "run_mismatch":
+            thread = await session.get(Thread, thread_id)
+            thread.run_id = uuid.uuid4()
+            await session.commit()
+
+        elif scenario == "incomplete_batch":
+            replay.pop()
+
+        with pytest.raises(ValueError):
+            await approval_repo.record_interruption(
+                session,
+                thread_id=thread_id,
+                user_id=user_id,
+                interrupt_id=interrupt_id,
+                tool_calls=replay,
+            )
+
+        await session.rollback()
+
+        for model in (Approval, ToolCall):
+            count = await session.scalar(
+                select(func.count())
+                .select_from(model)
+                .where(model.thread_id == thread_id)
+            )
+            assert count == len(original)
+
+        for approval_id, original_call in zip(
+            approval_ids, original, strict=True
+        ):
+            approval = await session.get(Approval, approval_id)
+            call = await session.get(
+                ToolCall, approval.tool_call_id
+            )
+
+            assert approval.status == "pending"
+            assert approval.decided_at is None
+            assert approval.execution_started_at is None
+            assert approval.executed_at is None
+            assert call.arguments == original_call["arguments"]
+            assert call.result is None

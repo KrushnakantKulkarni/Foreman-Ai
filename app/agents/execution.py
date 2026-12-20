@@ -1,4 +1,4 @@
-from uuid import UUID
+from uuid import UUID, uuid4
 from langgraph.types import Command
 
 from fastapi import HTTPException
@@ -61,10 +61,13 @@ async def invoke_thread(
     if graph_factory is not None:
         graph = graph_factory(allowed_tools)
 
+    run_id = uuid4()
+
     acquired = await thread_repo.acquire(
         session,
         id=thread_id,
         user_id=user_id,
+        run_id=run_id,
     )
 
     if not acquired:
@@ -88,6 +91,7 @@ async def invoke_thread(
             {
                 "messages": [HumanMessage(content=message)],
                 "iteration_count": 0,
+                "run_id": str(run_id),
             },
             config=config,
             durability="sync",
@@ -130,6 +134,7 @@ async def invoke_thread(
             return {
                 "thread_id": str(thread_id),
                 "status": "waiting_approval",
+                "run_id": str(run_id),
                 "approval_ids": [
                     str(approval_id)
                     for approval_id in approval_ids
@@ -218,10 +223,11 @@ async def resume_thread(
     thread_id: UUID,
     user_id: UUID,
     decision: bool,
+    run_id: UUID,
+    approval_ids: list[UUID],
     graph,
 ) -> dict:
     """Authorize and resume an owned interrupted thread."""
-    from datetime import datetime, timezone
 
     if type(decision) is not bool:
         raise HTTPException(
@@ -241,6 +247,9 @@ async def resume_thread(
                 status_code=404,
                 detail={"code": "thread_not_found"},
             )
+
+        if thread.run_id != run_id:
+            raise ValueError("Thread run mismatch")
 
         agent = await agent_repo.get_by_id(
             session,
@@ -274,7 +283,15 @@ async def resume_thread(
             }
         }
 
+        await session.refresh(thread)
+
+        if thread.run_id != run_id:
+            raise ValueError("Thread run changed")
+
         snapshot = await graph.aget_state(config)
+
+        if snapshot.values.get("run_id") != str(run_id):
+            raise ValueError("Checkpoint run mismatch")
 
         interruptions = [
             interruption
@@ -293,11 +310,38 @@ async def resume_thread(
 
         tool_calls = payload["tool_calls"]
 
+        await session.refresh(agent, with_for_update=True)
+
+        prepared = []
+
         for call in tool_calls:
-            get_tool(call["name"])
+            tool = get_tool(call["name"])
 
             if call["name"] not in agent.allowed_tools:
                 raise ValueError("Tool not allowed")
+
+            if not tool.sensitive:
+                if decision:
+                    raise ValueError("Mixed approval batch unsupported")
+                continue
+
+            arguments = call["arguments"]
+
+            if decision:
+                if tool.name != "send_email" or tool.handler is None:
+                    raise ValueError("Sensitive tool unavailable")
+
+                if (
+                    not isinstance(arguments, dict)
+                    or set(arguments) != {"to", "subject", "body"}
+                    or any(
+                        not isinstance(value, str) or not value.strip()
+                        for value in arguments.values()
+                    )
+                ):
+                    raise ValueError("Invalid sensitive tool arguments")
+
+            prepared.append((tool.handler, dict(arguments)))
 
         approvals = await approval_repo.validate_pending_interruption(
             session,
@@ -305,13 +349,42 @@ async def resume_thread(
             user_id=user_id,
             interrupt_id=interruption.id,
             tool_calls=tool_calls,
+            run_id=run_id,
         )
 
-        decided_at = datetime.now(timezone.utc)
+        expected_ids = [approval.id for approval in approvals]
 
-        for approval in approvals:
-            approval.status = "approved" if decision else "rejected"
-            approval.decided_at = decided_at
+        if (
+            len(approval_ids) != len(expected_ids)
+            or len(set(approval_ids)) != len(approval_ids)
+            or set(approval_ids) != set(expected_ids)
+        ):
+            raise ValueError("Approval identity mismatch")
+
+        for approval_id in expected_ids:
+            changed = await approval_repo.decide_pending(
+                session,
+                approval_id=approval_id,
+                thread_id=thread_id,
+                user_id=user_id,
+                run_id=run_id,
+                decision=decision,
+            )
+
+            if not changed:
+                raise ValueError("Approval decision conflict")
+
+            if decision:
+                claimed = await approval_repo.claim_execution(
+                    session,
+                    approval_id=approval_id,
+                    thread_id=thread_id,
+                    user_id=user_id,
+                    run_id=run_id,
+                )
+
+                if not claimed:
+                    raise ValueError("Execution claim conflict")
 
         await session.commit()
 
@@ -328,6 +401,23 @@ async def resume_thread(
         raise
 
     try:
+        if decision:
+            for approval_id, (handler, arguments) in zip(
+                expected_ids, prepared, strict=True
+            ):
+                result = await handler(**arguments)
+
+                await approval_repo.complete_execution(
+                    session,
+                    approval_id=approval_id,
+                    thread_id=thread_id,
+                    user_id=user_id,
+                    run_id=run_id,
+                    result=result,
+                )
+
+                await session.commit()
+
         await resume_interrupted_graph(
             graph=graph,
             thread_id=thread_id,
