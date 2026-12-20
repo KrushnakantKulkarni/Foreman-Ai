@@ -6,6 +6,9 @@ class Settings(BaseSettings):
     log_level: str = "DEBUG"
     SECRET_KEY: str  # No default — must be set in .env; app will fail to start if missing
 
+    openai_api_key: str | None = None
+    llm_model: str | None = None
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

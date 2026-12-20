@@ -1,15 +1,14 @@
 from langgraph.graph import END, START, StateGraph
 
-from app.agents.nodes import agent_node, tool_node
+from app.agents.nodes import (
+    agent_node,
+    human_approval_node,
+    tool_node,
+)
 from app.agents.routing import route_agent
 from app.agents.state import AgentState
 from app.llm.gateway import LLMGateway
 from app.tools.registry import ToolExecutor
-
-
-async def approval_node(state: AgentState) -> dict:
-    """Routing placeholder; approval is not implemented."""
-    return {"messages": []}
 
 
 def build_agent_graph(
@@ -27,7 +26,7 @@ def build_agent_graph(
 
     graph.add_node("agent", run_agent)
     graph.add_node("tool", run_tool)
-    graph.add_node("approval", approval_node)
+    graph.add_node("approval", human_approval_node)
 
     graph.add_edge(START, "agent")
 

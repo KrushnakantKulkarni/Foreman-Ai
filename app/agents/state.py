@@ -16,3 +16,4 @@ class AgentState(TypedDict):
 
     messages: Annotated[list[AnyMessage], add_messages]
     iteration_count: NotRequired[int]
+    approval_decision: NotRequired[bool]

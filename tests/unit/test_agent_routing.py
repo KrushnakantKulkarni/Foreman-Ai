@@ -186,10 +186,10 @@ def test_sensitive_tool_does_not_bypass_validation(names):
     [
         ([], ["agent"]),
         (["search_knowledge_base"], ["agent", "tool"]),
-        (["send_email"], ["agent", "approval"]),
+        (["send_email"], ["agent", "__interrupt__"]),
         (
             ["search_knowledge_base", "send_email"],
-            ["agent", "approval"],
+            ["agent", "__interrupt__"],
         ),
     ],
 )
@@ -216,13 +216,15 @@ async def test_compiled_graph_executes_correct_branch(
         ],
     )
 
+    search_handler = AsyncMock(return_value=["document"])
+
     graph = compile_agent_graph(
         InMemorySaver(),
         gateway=gateway,
         model="mock-model",
         executor=ToolExecutor(
             ["search_knowledge_base"],
-            knowledge_search=AsyncMock(return_value=["document"]),
+            knowledge_search=search_handler,
         ),
     )
 
@@ -246,7 +248,37 @@ async def test_compiled_graph_executes_correct_branch(
 
     snapshot = await graph.aget_state(config)
 
-    assert snapshot.next == ()
+    if "__interrupt__" in expected_nodes:
+        assert snapshot.next == ("approval",)
+
+        interruptions = [
+            interruption
+            for task in snapshot.tasks
+            for interruption in task.interrupts
+        ]
+
+        assert len(interruptions) == 1
+
+        payload = interruptions[0].value
+
+        assert payload["type"] == "human_approval_required"
+
+        assert payload["tool_calls"] == [
+            {
+                "id": f"call-{index}",
+                "name": name,
+                "arguments": (
+                    {"query": "Python"}
+                    if name == "search_knowledge_base"
+                    else {}
+                ),
+            }
+            for index, name in enumerate(names)
+        ]
+
+        assert "approval_decision" not in snapshot.values
+    else:
+        assert snapshot.next == ()
     messages = snapshot.values["messages"]
     tool_executed = "tool" in expected_nodes
 
@@ -258,7 +290,11 @@ async def test_compiled_graph_executes_correct_branch(
         for call in messages[1].tool_calls
     ] == names
 
+    if not tool_executed:
+        search_handler.assert_not_awaited()
+
     if tool_executed:
+        search_handler.assert_awaited_once_with("Python")
         assert isinstance(messages[-1], ToolMessage)
         assert messages[-1].status == "success"
         assert messages[-1].tool_call_id == "call-0"

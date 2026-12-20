@@ -12,6 +12,8 @@ from app.agents.state import (
     IterationLimitError,
     MAX_ITERATIONS,
 )
+from langgraph.types import interrupt
+
 from app.llm.gateway import LLMGateway
 from app.llm.models import LLMRequest, Message
 from app.tools.registry import ToolExecutionError, ToolExecutor
@@ -159,3 +161,34 @@ async def tool_node(
         )
 
     return {"messages": results}
+
+
+
+async def human_approval_node(state: AgentState) -> dict:
+    """Pause sensitive proposals until a trusted decision is supplied."""
+
+    from app.agents.routing import route_agent
+
+    if route_agent(state) != "approval":
+        raise ToolExecutionError("Expected sensitive tool proposal")
+
+    last_message = state["messages"][-1]
+
+    decision = interrupt(
+        {
+            "type": "human_approval_required",
+            "tool_calls": [
+                {
+                    "id": call["id"],
+                    "name": call["name"],
+                    "arguments": call["args"],
+                }
+                for call in last_message.tool_calls
+            ],
+        }
+    )
+
+    if type(decision) is not bool:
+        raise ToolExecutionError("Invalid approval decision")
+
+    return {"approval_decision": decision}
