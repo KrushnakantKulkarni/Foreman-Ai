@@ -1,7 +1,8 @@
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
-from app.db.models import Agent, User
+from sqlalchemy import select, update
+from app.db.models import Agent, Approval, Thread, ToolCall, User
 import uuid
+from datetime import datetime, timedelta, timezone
 
 class UserRepository:
     """
@@ -132,3 +133,389 @@ class AgentRepository:
         await session.delete(agent)
         await session.flush()
         return True
+
+
+class ThreadRepository:
+    """Ownership-scoped thread access and atomic status transitions."""
+
+    async def get_by_id(
+        self,
+        session: AsyncSession,
+        *,
+        id: uuid.UUID,
+        user_id: uuid.UUID,
+    ) -> Thread | None:
+        result = await session.execute(
+            select(Thread).where(
+                Thread.id == id,
+                Thread.user_id == user_id,
+            )
+        )
+        return result.scalar_one_or_none()
+
+    async def compare_and_set_status(
+        self,
+        session: AsyncSession,
+        *,
+        id: uuid.UUID,
+        user_id: uuid.UUID,
+        expected_status: str,
+        new_status: str,
+    ) -> bool:
+        result = await session.execute(
+            update(Thread)
+            .where(
+                Thread.id == id,
+                Thread.user_id == user_id,
+                Thread.status == expected_status,
+            )
+            .values(status=new_status)
+            .returning(Thread.id)
+        )
+        return result.scalar_one_or_none() is not None
+
+    async def acquire(
+        self,
+        session: AsyncSession,
+        *,
+        id: uuid.UUID,
+        user_id: uuid.UUID,
+        run_id: uuid.UUID | None = None,
+    ) -> bool:
+        result = await session.execute(
+            update(Thread)
+            .where(
+                Thread.id == id,
+                Thread.user_id == user_id,
+                Thread.status == "idle",
+            )
+            .values(
+                status="running",
+                run_id=run_id or uuid.uuid4(),
+            )
+            .returning(Thread.id)
+        )
+        return result.scalar_one_or_none() is not None
+
+
+
+class ApprovalRepository:
+    """Persist sensitive proposals within an owned thread transaction."""
+
+    async def record_interruption(
+        self,
+        session: AsyncSession,
+        *,
+        thread_id: uuid.UUID,
+        user_id: uuid.UUID,
+        interrupt_id: str,
+        tool_calls: list[dict],
+    ) -> list[uuid.UUID]:
+        from app.tools.registry import get_tool
+
+        result = await session.execute(
+            select(Thread)
+            .where(
+                Thread.id == thread_id,
+                Thread.user_id == user_id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        thread = result.scalar_one_or_none()
+
+        if thread is None:
+            raise LookupError("Thread not found")
+
+        if thread.status not in {"running", "waiting_approval"}:
+            raise ValueError("Invalid thread status")
+
+        if not isinstance(interrupt_id, str) or not interrupt_id.strip():
+            raise ValueError("Invalid interruption ID")
+
+        sensitive_calls = [
+            call for call in tool_calls
+            if get_tool(call["name"]).sensitive
+        ]
+
+        if not sensitive_calls:
+            raise ValueError("No sensitive proposals")
+
+        if thread.run_id is None:
+            raise ValueError("Missing thread run identity")
+
+        if thread.status == "waiting_approval":
+            approvals = await self.validate_pending_interruption(
+                session,
+                thread_id=thread_id,
+                user_id=user_id,
+                interrupt_id=interrupt_id,
+                tool_calls=tool_calls,
+                run_id=thread.run_id,
+            )
+            return [approval.id for approval in approvals]
+
+        approval_ids = []
+
+        for call in sensitive_calls:
+            approval_id = uuid.uuid5(
+                thread_id,
+                f"{thread.run_id}:{interrupt_id}:{call['id']}",
+            )
+
+            existing = await session.execute(
+                select(Approval).where(
+                    Approval.id == approval_id,
+                    Approval.user_id == user_id,
+                    Approval.thread_id == thread_id,
+                )
+            )
+
+            if existing.scalar_one_or_none() is not None:
+                raise ValueError("Unexpected existing approval")
+
+            if thread.status != "running":
+                raise ValueError("Unexpected interruption")
+
+            tool_call = ToolCall(
+                id=uuid.uuid4(),
+                user_id=user_id,
+                thread_id=thread_id,
+                tool_name=call["name"],
+                arguments=call["arguments"],
+            )
+            session.add(tool_call)
+            await session.flush()
+
+            approval = Approval(
+                id=approval_id,
+                user_id=user_id,
+                thread_id=thread_id,
+                tool_call_id=tool_call.id,
+                status="pending",
+                run_id=thread.run_id,
+                expires_at=(
+                    datetime.now(timezone.utc)
+                    + timedelta(hours=24)
+                ),
+            )
+
+            session.add(approval)
+            approval_ids.append(approval_id)
+
+        if thread.status == "running":
+            thread.status = "waiting_approval"
+
+        await session.flush()
+        return approval_ids
+
+    async def validate_pending_interruption(
+        self,
+        session: AsyncSession,
+        *,
+        thread_id: uuid.UUID,
+        user_id: uuid.UUID,
+        interrupt_id: str,
+        tool_calls: list[dict],
+        run_id: uuid.UUID,
+    ) -> list[Approval]:
+        from app.tools.registry import get_tool
+
+        approvals = []
+        now = datetime.now(timezone.utc)
+
+        for call in tool_calls:
+            if not get_tool(call["name"]).sensitive:
+                continue
+
+            approval_id = uuid.uuid5(
+                thread_id,
+                f"{run_id}:{interrupt_id}:{call['id']}",
+            )
+
+            result = await session.execute(
+                select(Approval, ToolCall)
+                .join(
+                    ToolCall,
+                    Approval.tool_call_id == ToolCall.id,
+                )
+                .where(
+                    Approval.id == approval_id,
+                    Approval.user_id == user_id,
+                    Approval.thread_id == thread_id,
+                    ToolCall.user_id == user_id,
+                    ToolCall.thread_id == thread_id,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+
+            row = result.one_or_none()
+
+            if row is None:
+                raise ValueError("Approval not found")
+
+            approval, tool_call = row
+
+            if approval.run_id != run_id:
+                raise ValueError("Approval run mismatch")
+
+            if approval.execution_started_at is not None:
+                raise ValueError("Execution already claimed")
+
+            if tool_call.result is not None:
+                raise ValueError("Tool result already exists")
+
+            if approval.status != "pending":
+                raise ValueError("Approval is not pending")
+
+            if approval.expires_at <= now:
+                raise ValueError("Approval expired")
+
+            if approval.decided_at is not None:
+                raise ValueError("Approval already decided")
+
+            if approval.executed_at is not None:
+                raise ValueError("Approval already executed")
+
+            if (
+                tool_call.tool_name != call["name"]
+                or tool_call.arguments != call["arguments"]
+            ):
+                raise ValueError("Approval proposal mismatch")
+
+            approvals.append(approval)
+
+        if not approvals:
+            raise ValueError("No pending sensitive approvals")
+
+        expected_ids = {approval.id for approval in approvals}
+
+        if len(expected_ids) != len(approvals):
+            raise ValueError("Duplicate approval proposals")
+
+        result = await session.execute(
+            select(Approval.id).where(
+                Approval.thread_id == thread_id,
+                Approval.user_id == user_id,
+                Approval.run_id == run_id,
+                Approval.status == "pending",
+            )
+        )
+
+        if set(result.scalars().all()) != expected_ids:
+            raise ValueError("Incomplete approval batch")
+
+        return approvals
+
+    async def decide_pending(
+        self,
+        session: AsyncSession,
+        *,
+        approval_id: uuid.UUID,
+        thread_id: uuid.UUID,
+        user_id: uuid.UUID,
+        run_id: uuid.UUID,
+        decision: bool,
+    ) -> bool:
+        if type(decision) is not bool:
+            raise ValueError("Invalid approval decision")
+
+        now = datetime.now(timezone.utc)
+
+        result = await session.execute(
+            update(Approval)
+            .where(
+                Approval.id == approval_id,
+                Approval.thread_id == thread_id,
+                Approval.user_id == user_id,
+                Approval.run_id == run_id,
+                Approval.status == "pending",
+                Approval.expires_at > now,
+                Approval.decided_at.is_(None),
+                Approval.execution_started_at.is_(None),
+                Approval.executed_at.is_(None),
+            )
+            .values(
+                status="approved" if decision else "rejected",
+                decided_at=now,
+            )
+            .returning(Approval.id)
+        )
+
+        return result.scalar_one_or_none() is not None
+
+    async def claim_execution(
+        self,
+        session: AsyncSession,
+        *,
+        approval_id: uuid.UUID,
+        thread_id: uuid.UUID,
+        user_id: uuid.UUID,
+        run_id: uuid.UUID,
+    ) -> bool:
+        result = await session.execute(
+            update(Approval)
+            .where(
+                Approval.id == approval_id,
+                Approval.thread_id == thread_id,
+                Approval.user_id == user_id,
+                Approval.run_id == run_id,
+                Approval.status == "approved",
+                Approval.decided_at.is_not(None),
+                Approval.execution_started_at.is_(None),
+                Approval.executed_at.is_(None),
+            )
+            .values(
+                execution_started_at=datetime.now(timezone.utc),
+            )
+            .returning(Approval.id)
+        )
+
+        return result.scalar_one_or_none() is not None
+
+    async def complete_execution(
+        self,
+        session: AsyncSession,
+        *,
+        approval_id: uuid.UUID,
+        thread_id: uuid.UUID,
+        user_id: uuid.UUID,
+        run_id: uuid.UUID,
+        result: dict,
+    ) -> None:
+        statement = (
+            select(Approval, ToolCall)
+            .join(
+                ToolCall,
+                Approval.tool_call_id == ToolCall.id,
+            )
+            .where(
+                Approval.id == approval_id,
+                Approval.thread_id == thread_id,
+                Approval.user_id == user_id,
+                Approval.run_id == run_id,
+                Approval.status == "approved",
+                Approval.execution_started_at.is_not(None),
+                Approval.executed_at.is_(None),
+                ToolCall.user_id == user_id,
+                ToolCall.thread_id == thread_id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+        row = (await session.execute(statement)).one_or_none()
+
+        if row is None:
+            raise ValueError("Execution cannot be completed")
+
+        approval, tool_call = row
+
+        if tool_call.result is not None:
+            raise ValueError("Tool result already exists")
+
+        tool_call.result = result
+        approval.executed_at = datetime.now(timezone.utc)
+
+        await session.flush()

@@ -30,12 +30,21 @@ class LLMRequest(BaseModel):
     max_tokens: int = Field(default=1000, gt=0)
 
 
+class ToolCall(BaseModel):
+    """An untrusted tool proposal returned by an LLM."""
+
+    id: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    arguments: dict
+
+
 class LLMResponse(BaseModel):
     """Response from an LLM provider."""
     content: str
     model: str
     usage: Usage
     provider: str | None = None
+    tool_calls: list[ToolCall] = Field(default_factory=list)
 
 
 class LLMError(Exception):
