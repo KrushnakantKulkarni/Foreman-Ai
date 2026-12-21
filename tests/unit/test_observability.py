@@ -262,9 +262,14 @@ async def test_unexpected_error_request_id(monkeypatch):
         )
 
     assert response.status_code == 500
-    assert response.json() == {
-        "code": "internal_server_error"
-    }
+    body = response.json()
+    assert body["code"] == "internal_server_error"
+    assert body["status"] == 500
+    assert body["type"] == "about:blank"
+    assert body["request_id"] == response.headers["X-Request-ID"]
+    assert response.headers["content-type"].startswith(
+        "application/problem+json"
+    )
     assert UUID(response.headers["X-Request-ID"]).version == 4
     assert "PRIVATE_ERROR_MARKER" not in response.text
     assert obs.request_id_var.get() is None

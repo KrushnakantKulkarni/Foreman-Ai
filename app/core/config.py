@@ -14,6 +14,11 @@ class Settings(BaseSettings):
     langfuse_secret_key: str | None = None
     langfuse_host: str = "https://cloud.langfuse.com"
 
+    upstash_redis_rest_url: str | None = None
+    upstash_redis_rest_token: str | None = None
+    redis_timeout_seconds: float = 3.0
+    cors_allowed_origins: list[str] = []
+
     audit_enabled: bool = False
     audit_data_dir: str = "~/.foreman/audit"
 

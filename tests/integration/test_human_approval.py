@@ -454,7 +454,7 @@ async def test_invoke_http_status(
         )
 
         assert response.status_code == expected_status
-        assert response.json() == {"code": expected_code}
+        assert response.json()["code"] == expected_code
 
         async with AsyncSessionLocal() as session:
             thread = await session.get(Thread, thread_id)
@@ -492,7 +492,7 @@ async def test_invoke_rejects_foreign_owner(client, owned_thread):
         )
 
         assert response.status_code == 404
-        assert response.json() == {"code": "thread_not_found"}
+        assert response.json()["code"] == "thread_not_found"
 
     finally:
         app.dependency_overrides.pop(get_current_user, None)

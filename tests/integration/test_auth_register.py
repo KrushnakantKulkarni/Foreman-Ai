@@ -25,7 +25,7 @@ async def test_register_duplicate_yields_409(client: AsyncClient):
     
     response = await client.post("/auth/register", json=payload)
     assert response.status_code == 409
-    assert response.json() == {"code": "email_already_exists"}
+    assert response.json()["code"] == "email_already_exists"
 
 @pytest.mark.integration
 @pytest.mark.parametrize("password, expected_status", [

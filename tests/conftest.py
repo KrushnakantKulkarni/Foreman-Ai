@@ -49,6 +49,14 @@ async def setup_and_teardown_db():
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.drop_all)
             await conn.run_sync(Base.metadata.create_all)
+            from sqlalchemy import text
+
+            await conn.execute(
+                text(
+                    "INSERT INTO feature_flags (name, enabled) "
+                    "VALUES ('INVOKES_ENABLED', true)"
+                )
+            )
 
         async_session = async_sessionmaker(
             engine, expire_on_commit=False
@@ -76,3 +84,31 @@ async def client(setup_and_teardown_db):
 async def db_session(setup_and_teardown_db):
     async with setup_and_teardown_db() as session:
         yield session
+@pytest.fixture(autouse=True)
+def mock_redis_admission(monkeypatch):
+    from unittest.mock import AsyncMock
+    from app.core import rate_limiter
+
+    async def fake_command(*args):
+        script = args[1]
+
+        if script == rate_limiter.RATE_LIMIT_SCRIPT:
+            return [1, 60]
+
+        if script == rate_limiter.ACQUIRE_LEASE_SCRIPT:
+            return 1
+
+        if script == rate_limiter.RELEASE_LEASE_SCRIPT:
+            return 1
+
+        raise AssertionError("Unexpected Redis command")
+
+    command = AsyncMock(side_effect=fake_command)
+
+    monkeypatch.setattr(
+        rate_limiter,
+        "redis_command",
+        command,
+    )
+
+    return command

@@ -140,3 +140,45 @@ class AuthSession(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked_reason: Mapped[str | None] = mapped_column(String(50), nullable=True)  # logout | logout_all | reuse | expiry | password_change
+
+class FeatureFlag(Base):
+    __tablename__ = "feature_flags"
+
+    name = Column(String(100), primary_key=True)
+    enabled = Column(Boolean, nullable=False)
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+class IdempotencyKey(Base):
+    __tablename__ = "idempotency_keys"
+
+    user_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    thread_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("threads.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    operation = Column(String(30), primary_key=True)
+    key_hash = Column(String(64), primary_key=True)
+
+    request_hash = Column(String(64), nullable=False)
+    status = Column(String(20), nullable=False)
+    response_body = Column(JSONB, nullable=True)
+
+    created_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    completed_at = Column(
+        DateTime(timezone=True),
+        nullable=True,
+    )

@@ -684,12 +684,42 @@ async def test_sensitive_http_execution_loop(
 
             return
 
+        replay_headers = {
+            "Idempotency-Key": str(uuid4())
+        }
+
         resumed = await client.post(
             f"/threads/{thread_id}/resume",
             json=payload,
+            headers=replay_headers,
         )
 
         assert resumed.status_code == 200
+
+        replayed = await client.post(
+            f"/threads/{thread_id}/resume",
+            json=payload,
+            headers=replay_headers,
+        )
+
+        assert replayed.status_code == 200
+        assert replayed.json() == resumed.json()
+
+        if decision:
+            handler.assert_awaited_once_with(**arguments)
+        else:
+            handler.assert_not_awaited()
+
+        gateway.chat.assert_awaited_once()
+
+        conflict = await client.post(
+            f"/threads/{thread_id}/resume",
+            json={**payload, "decision": not decision},
+            headers=replay_headers,
+        )
+
+        assert conflict.status_code == 409
+        assert conflict.json()["code"] == "idempotency_conflict"
 
         spans = trace_exporter.get_finished_spans()
         observations = {span.name: span for span in spans}
