@@ -577,6 +577,7 @@ async def test_invoke_http_success(
         assert response.json() == {
             "thread_id": str(thread_id),
             "status": "idle",
+            "assistant_response": "Hello from Foreman",
         }
 
         gateway.chat.assert_awaited_once()
@@ -1434,3 +1435,474 @@ async def test_approval_rejects_invalid_replay(
             assert approval.executed_at is None
             assert call.arguments == original_call["arguments"]
             assert call.result is None
+
+
+@pytest.mark.asyncio
+async def test_expired_demo_cannot_approve_but_can_reject(
+    client,
+    owned_thread,
+    interrupted_thread,
+    gateway,
+    monkeypatch,
+):
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import select
+    from app.main import app
+    from app.api.deps import get_current_user
+    from app.db.models import User, IdempotencyKey
+    from app.db.session import AsyncSessionLocal
+    from app.agents import execution
+
+    user_id, thread_id = owned_thread
+    graph, executor, identity = interrupted_thread
+
+    async with AsyncSessionLocal() as session:
+        user = await session.get(User, user_id)
+
+        user.is_owner = False
+        user.is_demo = True
+        user.demo_expires_at = (
+            datetime.now(timezone.utc)
+            - timedelta(seconds=1)
+        )
+
+        await session.commit()
+
+    payload = {
+        "run_id": str(identity["run_id"]),
+        "approval_ids": [
+            str(value) for value in identity["approval_ids"]
+        ],
+        "decision": True,
+    }
+
+    headers = {"Idempotency-Key": str(uuid.uuid4())}
+
+    from unittest.mock import Mock
+
+    handler_lookup = Mock(wraps=execution.get_tool)
+    monkeypatch.setattr(execution, "get_tool", handler_lookup)
+
+    app.dependency_overrides[get_current_user] = lambda: user_id
+
+    try:
+        blocked = await client.post(
+            f"/threads/{thread_id}/resume",
+            json=payload,
+            headers=headers,
+        )
+
+        assert blocked.status_code == 403
+        assert blocked.json()["code"] == "demo_expired"
+        handler_lookup.assert_not_called()
+
+        async with AsyncSessionLocal() as session:
+            approval = await session.get(
+                Approval, identity["approval_ids"][0]
+            )
+
+            thread = await session.get(Thread, thread_id)
+
+            assert approval.status == "pending"
+            assert approval.execution_started_at is None
+            assert approval.executed_at is None
+            assert thread.status == "waiting_approval"
+
+            reservation = await session.scalar(
+                select(IdempotencyKey).where(
+                    IdempotencyKey.thread_id == thread_id,
+                    IdempotencyKey.operation == "resume",
+                )
+            )
+
+            assert reservation is None
+
+        rejected = await client.post(
+            f"/threads/{thread_id}/resume",
+            json={**payload, "decision": False},
+            headers=headers,
+        )
+
+        assert rejected.status_code == 200, rejected.text
+        assert rejected.json()["approval_decision"] is False
+
+        async with AsyncSessionLocal() as session:
+            approval = await session.get(
+                Approval, identity["approval_ids"][0]
+            )
+
+            thread = await session.get(Thread, thread_id)
+
+            call = await session.get(
+                ToolCall, approval.tool_call_id
+            )
+
+            assert approval.status == "rejected"
+            assert approval.execution_started_at is None
+            assert approval.executed_at is None
+            assert call.result is None
+            assert thread.status == "idle"
+
+        gateway.chat.assert_awaited_once()
+        executor.execute.assert_not_awaited()
+
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+
+
+@pytest.mark.asyncio
+async def test_unsupported_history_does_not_reserve_execution(
+    client,
+    owned_thread,
+    interrupted_thread,
+    gateway,
+    monkeypatch,
+):
+    from sqlalchemy import select
+    from unittest.mock import Mock
+    from app.main import app
+    from app.api.deps import get_current_user
+    from app.api.routes import threads
+    from app.core.config import settings
+    from app.db.models import User, IdempotencyKey
+    from app.db.session import AsyncSessionLocal
+
+    user_id, thread_id = owned_thread
+    graph, executor, identity = interrupted_thread
+
+    async with AsyncSessionLocal() as session:
+        user = await session.get(User, user_id)
+        user.is_owner = True
+        await session.commit()
+
+    monkeypatch.setattr(settings, "openai_api_key", "test-key")
+    monkeypatch.setattr(settings, "llm_model", "mock-model")
+
+    provider = Mock(return_value=gateway)
+    monkeypatch.setattr(threads, "OpenAIAdapter", provider)
+
+    app.dependency_overrides[get_current_user] = lambda: user_id
+
+    try:
+        rejected = await client.post(
+            f"/threads/{thread_id}/resume",
+            json={
+                "run_id": str(identity["run_id"]),
+                "approval_ids": [
+                    str(value)
+                    for value in identity["approval_ids"]
+                ],
+                "decision": False,
+            },
+        )
+
+        assert rejected.status_code == 200, rejected.text
+
+        headers = {"Idempotency-Key": str(uuid.uuid4())}
+
+        for _ in range(2):
+            response = await client.post(
+                f"/threads/{thread_id}/invoke",
+                headers=headers,
+                json={"message": "Continue conversation"},
+            )
+
+            assert response.status_code == 409
+            assert response.json()["code"] == "unsupported_history"
+
+        async with AsyncSessionLocal() as session:
+            thread = await session.get(Thread, thread_id)
+
+            assert thread.status == "idle"
+            assert thread.run_id == identity["run_id"]
+
+            reservation = await session.scalar(
+                select(IdempotencyKey).where(
+                    IdempotencyKey.thread_id == thread_id,
+                    IdempotencyKey.operation == "invoke",
+                )
+            )
+
+            assert reservation is None
+
+        provider.assert_not_called()
+        gateway.chat.assert_awaited_once()
+        executor.execute.assert_not_awaited()
+
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_unsupported_history(
+    client,
+    owned_thread,
+    interrupted_thread,
+    gateway,
+    monkeypatch,
+):
+    import asyncio
+    from sqlalchemy import select
+    from unittest.mock import Mock
+    from app.auth.tokens import create_access_token
+    from app.api.routes import threads
+    from app.core.config import settings
+    from app.db.models import User, IdempotencyKey
+    from app.db.session import AsyncSessionLocal
+
+    user_id, thread_id = owned_thread
+    graph, executor, identity = interrupted_thread
+
+    async with AsyncSessionLocal() as session:
+        user = await session.get(User, user_id)
+        user.is_owner = True
+        await session.commit()
+
+    monkeypatch.setattr(settings, "openai_api_key", "test-key")
+    monkeypatch.setattr(settings, "llm_model", "mock-model")
+
+    provider = Mock(return_value=gateway)
+    monkeypatch.setattr(threads, "OpenAIAdapter", provider)
+
+    headers = {
+        "Authorization": f"Bearer {create_access_token(user_id)}",
+        "Idempotency-Key": str(uuid.uuid4()),
+    }
+
+    rejected = await client.post(
+        f"/threads/{thread_id}/resume",
+        headers=headers,
+        json={
+            "run_id": str(identity["run_id"]),
+            "approval_ids": [
+                str(value)
+                for value in identity["approval_ids"]
+            ],
+            "decision": False,
+        },
+    )
+
+    assert rejected.status_code == 200, rejected.text
+
+    responses = await asyncio.wait_for(
+        asyncio.gather(*[
+            client.post(
+                f"/threads/{thread_id}/invoke",
+                headers=headers,
+                json={"message": "Continue conversation"},
+            )
+            for _ in range(2)
+        ]),
+        timeout=15,
+    )
+
+    for response in responses:
+        assert response.status_code == 409, response.text
+        assert response.json()["code"] == "unsupported_history"
+
+    async with AsyncSessionLocal() as session:
+        thread = await session.get(Thread, thread_id)
+
+        assert thread.status == "idle"
+        assert thread.run_id == identity["run_id"]
+
+        reservation = await session.scalar(
+            select(IdempotencyKey).where(
+                IdempotencyKey.thread_id == thread_id,
+                IdempotencyKey.operation == "invoke",
+            )
+        )
+
+        assert reservation is None
+
+    provider.assert_not_called()
+    gateway.chat.assert_awaited_once()
+    executor.execute.assert_not_awaited()
+
+@pytest.mark.asyncio
+async def test_history_rechecks_running_state(
+    client, owned_thread, interrupted_thread, monkeypatch
+):
+    from unittest.mock import Mock, AsyncMock
+    from app.api.routes import threads
+    from app.auth.tokens import create_access_token
+    from app.db.session import AsyncSessionLocal
+
+    user_id, thread_id = owned_thread
+    graph, _, identity = interrupted_thread
+
+    original_snapshot = graph.aget_state
+
+    async def read_during_execution(config):
+        snapshot = await original_snapshot(config)
+
+        async with AsyncSessionLocal() as session:
+            thread = await session.get(Thread, thread_id)
+            thread.status = "running"
+            await session.commit()
+
+        return snapshot
+
+    checkpointer = Mock()
+    checkpointer.setup = AsyncMock()
+    checkpointer.close = AsyncMock()
+
+    history_graph = Mock()
+    history_graph.aget_state = AsyncMock(
+        side_effect=read_during_execution
+    )
+
+    monkeypatch.setattr(
+        threads, "get_checkpointer",
+        Mock(return_value=checkpointer),
+    )
+    monkeypatch.setattr(
+        threads, "compile_agent_graph",
+        Mock(return_value=history_graph),
+    )
+
+    response = await client.get(
+        f"/threads/{thread_id}/messages",
+        headers={
+            "Authorization": f"Bearer {create_access_token(user_id)}"
+        },
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "thread_busy"
+
+    history_graph.aget_state.assert_awaited_once()
+    checkpointer.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_invoke_rechecks_history_after_initial_admission(
+    client, owned_thread, gateway, monkeypatch
+):
+    import asyncio
+    from unittest.mock import Mock
+    from app.api.routes import threads
+    from app.auth.tokens import create_access_token
+    from app.core.config import settings
+    from app.db.models import User, IdempotencyKey
+    from app.db.session import AsyncSessionLocal
+    from app.agents.execution import resume_thread
+
+    user_id, thread_id = owned_thread
+
+    async with AsyncSessionLocal() as session:
+        user = await session.get(User, user_id)
+        user.is_owner = True
+        await session.commit()
+
+    monkeypatch.setattr(settings, "openai_api_key", "test-key")
+    monkeypatch.setattr(settings, "llm_model", "mock-model")
+
+    provider = Mock(return_value=gateway)
+    monkeypatch.setattr(threads, "OpenAIAdapter", provider)
+
+    executor = AsyncMock()
+    checkpointer = await setup_checkpointer()
+
+    original_lock = threads.thread_repo.lock_owned_thread
+    reached_lock = asyncio.Event()
+    continue_request = asyncio.Event()
+
+    async def delayed_lock(*args, **kwargs):
+        reached_lock.set()
+        await continue_request.wait()
+        return await original_lock(*args, **kwargs)
+
+    monkeypatch.setattr(
+        threads.thread_repo,
+        "lock_owned_thread",
+        delayed_lock,
+    )
+
+    request_task = None
+
+    try:
+        graph = compile_agent_graph(
+            checkpointer.saver,
+            gateway=gateway,
+            model="mock-model",
+            executor=executor,
+        )
+
+        request_task = asyncio.create_task(
+            client.post(
+                f"/threads/{thread_id}/invoke",
+                headers={
+                    "Authorization": (
+                        f"Bearer {create_access_token(user_id)}"
+                    ),
+                    "Idempotency-Key": str(uuid.uuid4()),
+                },
+                json={"message": "Continue conversation"},
+            )
+        )
+
+        await asyncio.wait_for(reached_lock.wait(), timeout=15)
+
+        async with AsyncSessionLocal() as session:
+            first = await invoke_thread(
+                session,
+                thread_id=thread_id,
+                user_id=user_id,
+                message="Send an email",
+                graph=graph,
+            )
+
+            assert first["status"] == "waiting_approval"
+
+            await resume_thread(
+                session,
+                thread_id=thread_id,
+                user_id=user_id,
+                run_id=uuid.UUID(first["run_id"]),
+                approval_ids=[
+                    uuid.UUID(value)
+                    for value in first["approval_ids"]
+                ],
+                decision=False,
+                graph=graph,
+            )
+
+        continue_request.set()
+
+        response = await asyncio.wait_for(
+            request_task, timeout=15
+        )
+
+        assert response.status_code == 409, response.text
+        assert response.json()["code"] == "unsupported_history"
+
+        async with AsyncSessionLocal() as session:
+            thread = await session.get(Thread, thread_id)
+
+            assert thread.status == "idle"
+            assert str(thread.run_id) == first["run_id"]
+
+            reservation = await session.scalar(
+                select(IdempotencyKey).where(
+                    IdempotencyKey.thread_id == thread_id,
+                    IdempotencyKey.operation == "invoke",
+                )
+            )
+
+            assert reservation is None
+
+        provider.assert_not_called()
+        gateway.chat.assert_awaited_once()
+        executor.execute.assert_not_awaited()
+
+    finally:
+        continue_request.set()
+
+        if request_task is not None and not request_task.done():
+            request_task.cancel()
+            await asyncio.gather(
+                request_task, return_exceptions=True
+            )
+
+        await checkpointer.close()

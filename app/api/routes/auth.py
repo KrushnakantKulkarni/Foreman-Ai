@@ -1,3 +1,8 @@
+from uuid import UUID
+
+from app.api.deps import get_current_user
+from app.auth.sessions import logout_session
+
 from pydantic import ConfigDict
 from pydantic import field_validator
 import secrets
@@ -155,13 +160,20 @@ async def login(
         samesite="lax",
         path="/auth",
     )
+    response.delete_cookie(
+        key=CSRF_COOKIE_NAME,
+        path="/auth",
+        secure=True,
+        samesite="lax",
+    )
+
     response.set_cookie(
         key=CSRF_COOKIE_NAME,
         value=csrf_token,
         httponly=False,  # JS must read this for double-submit
         secure=True,
         samesite="lax",
-        path="/auth",
+        path="/",
         # No max_age = session cookie (expires when browser closes)
     )
 
@@ -242,13 +254,20 @@ async def refresh(
         path="/auth",
     )
 
+    response.delete_cookie(
+        key=CSRF_COOKIE_NAME,
+        path="/auth",
+        secure=True,
+        samesite="lax",
+    )
+
     response.set_cookie(
         key=CSRF_COOKIE_NAME,
         value=new_csrf_token,
         httponly=False,
         secure=True,
         samesite="lax",
-        path="/auth",
+        path="/",
     )
 
     return {
@@ -305,3 +324,78 @@ async def register(
     await session.refresh(user)
 
     return {"id": str(user.id), "email": user.email}
+
+
+class CurrentUserResponse(BaseModel):
+    id: UUID
+    email: str
+    is_owner: bool
+    is_demo: bool
+    demo_expires_at: datetime | None
+    can_invoke: bool
+
+
+@router.get("/me", response_model=CurrentUserResponse)
+async def get_me(
+    current_user: UUID = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    user = await session.get(User, current_user)
+
+    if user is None:
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "invalid_token"},
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    can_invoke = user.is_owner or (
+        user.is_demo
+        and user.demo_expires_at is not None
+        and user.demo_expires_at > datetime.now(timezone.utc)
+    )
+
+    return CurrentUserResponse(
+        id=user.id,
+        email=user.email,
+        is_owner=user.is_owner,
+        is_demo=user.is_demo,
+        demo_expires_at=user.demo_expires_at,
+        can_invoke=can_invoke,
+    )
+
+
+@router.post("/logout", status_code=204)
+async def logout(
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+):
+    raw_token = request.cookies.get(REFRESH_COOKIE_NAME)
+
+    if raw_token:
+        await logout_session(
+            session,
+            raw_token=raw_token,
+        )
+
+    await session.commit()
+
+    response = Response(status_code=204)
+
+    response.delete_cookie(
+        key=REFRESH_COOKIE_NAME,
+        path="/auth",
+        httponly=True,
+        secure=True,
+        samesite="lax",
+    )
+
+    for path in ("/", "/auth"):
+        response.delete_cookie(
+            key=CSRF_COOKIE_NAME,
+            path=path,
+            secure=True,
+            samesite="lax",
+        )
+
+    return response

@@ -92,15 +92,23 @@ async def test_complete_demo_access_lifecycle(
 
     agent_id = UUID(created_agent.json()["id"])
 
-    # Seed the thread using the real database.
-    thread = Thread(
-        user_id=applicant.id,
-        agent_id=agent_id,
-        status="idle",
+    # Create the thread through the authenticated API.
+    created_thread = await client.post(
+        "/threads",
+        headers=headers,
+        json={"agent_id": str(agent_id)},
     )
 
-    db_session.add(thread)
-    await db_session.commit()
+    assert created_thread.status_code == 201
+    assert created_thread.json()["status"] == "idle"
+
+    thread = await db_session.get(
+        Thread,
+        UUID(created_thread.json()["id"]),
+    )
+
+    assert thread is not None
+    assert thread.user_id == applicant.id
 
     invoke_url = f"/threads/{thread.id}/invoke"
     payload = {"message": "Hello Foreman"}
@@ -194,6 +202,37 @@ async def test_complete_demo_access_lifecycle(
 
     assert invoked.status_code == 200
     assert invoked.json()["status"] == "idle"
+    assert invoked.json()["assistant_response"] == "Hello from Foreman"
+
+    history_url = f"/threads/{thread.id}/messages"
+
+    history = await client.get(
+        history_url,
+        headers=headers,
+    )
+
+    assert history.status_code == 200
+    assert history.json() == [
+        {"role": "user", "content": "Hello Foreman"},
+        {"role": "assistant", "content": "Hello from Foreman"},
+    ]
+
+    page = await client.get(
+        f"{history_url}?limit=1&offset=1",
+        headers=headers,
+    )
+
+    assert page.status_code == 200
+    assert page.json() == [
+        {"role": "assistant", "content": "Hello from Foreman"},
+    ]
+
+    foreign_history = await client.get(
+        history_url,
+        headers=owner_headers,
+    )
+
+    assert foreign_history.status_code == 404
 
     provider.assert_called_once()
     gateway.chat.assert_awaited_once()
@@ -213,8 +252,58 @@ async def test_complete_demo_access_lifecycle(
     assert replayed.status_code == 200
     assert replayed.json() == invoked.json()
 
+    replay_history = await client.get(
+        history_url,
+        headers=headers,
+    )
+
+    assert replay_history.status_code == 200
+    assert replay_history.json() == history.json()
+
     provider.assert_called_once()
     gateway.chat.assert_awaited_once()
+
+    # Verify text-only conversation continuity.
+    second_headers = {
+        **headers,
+        "Idempotency-Key": str(uuid4()),
+    }
+
+    second = await client.post(
+        invoke_url,
+        headers=second_headers,
+        json={"message": "What did I say earlier?"},
+    )
+
+    assert second.status_code == 200, second.text
+    assert second.json()["assistant_response"] == "Hello from Foreman"
+
+    llm_request = gateway.chat.call_args.args[0]
+
+    assert [
+        (message.role, message.content)
+        for message in llm_request.messages
+    ] == [
+        ("user", "Hello Foreman"),
+        ("assistant", "Hello from Foreman"),
+        ("user", "What did I say earlier?"),
+    ]
+
+    updated_history = await client.get(
+        history_url,
+        headers=headers,
+    )
+
+    assert updated_history.status_code == 200
+    assert updated_history.json() == [
+        {"role": "user", "content": "Hello Foreman"},
+        {"role": "assistant", "content": "Hello from Foreman"},
+        {"role": "user", "content": "What did I say earlier?"},
+        {"role": "assistant", "content": "Hello from Foreman"},
+    ]
+
+    assert gateway.chat.await_count == 2
+    assert provider.call_count == 2
 
     # 11. Simulate demo expiration.
     applicant.demo_expires_at = (
@@ -237,5 +326,5 @@ async def test_complete_demo_access_lifecycle(
         assert expired.status_code == 403
         assert expired.json()["code"] == "demo_expired"
 
-    provider.assert_called_once()
-    gateway.chat.assert_awaited_once()
+    assert provider.call_count == 2
+    assert gateway.chat.await_count == 2

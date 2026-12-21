@@ -138,7 +138,10 @@ async def test_invoke_kill_switch(
 
     await db_session.commit()
 
+    from langgraph.checkpoint.memory import InMemorySaver
+
     checkpointer = Mock()
+    checkpointer.saver = InMemorySaver()
     checkpointer.setup = AsyncMock()
     checkpointer.close = AsyncMock()
 

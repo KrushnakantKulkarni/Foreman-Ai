@@ -307,6 +307,12 @@ async def test_untrusted_resume_run_id(monkeypatch, telemetry):
 
     session = AsyncMock()
 
+    monkeypatch.setattr(
+        threads,
+        "require_demo_access",
+        AsyncMock(return_value=None),
+    )
+
     request = threads.ResumeRequest(
         run_id=uuid4(),
         approval_ids=[uuid4()],
