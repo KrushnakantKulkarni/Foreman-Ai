@@ -112,6 +112,7 @@ async def reserve_request(
     operation: str,
     key: str,
     payload: dict,
+    commit: bool = True,
 ) -> dict | None:
     statement = (
         insert(IdempotencyKey)
@@ -137,7 +138,8 @@ async def reserve_request(
     reserved = await session.scalar(statement)
 
     if reserved is not None:
-        await session.commit()
+        if commit:
+            await session.commit()
         return None
 
     replay = await find_replay(

@@ -1,5 +1,5 @@
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update
+from sqlalchemy import select, update, func
 from app.db.models import Agent, Approval, Thread, ToolCall, User
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -138,6 +138,54 @@ class AgentRepository:
 class ThreadRepository:
     """Ownership-scoped thread access and atomic status transitions."""
 
+    async def create_thread(
+        self,
+        session: AsyncSession,
+        *,
+        user_id: uuid.UUID,
+        agent_id: uuid.UUID,
+    ) -> Thread | None:
+        agent = await session.scalar(
+            select(Agent)
+            .where(
+                Agent.id == agent_id,
+                Agent.user_id == user_id,
+            )
+            .with_for_update()
+        )
+
+        if agent is None:
+            return None
+
+        thread = Thread(
+            user_id=user_id,
+            agent_id=agent_id,
+            status="idle",
+        )
+        session.add(thread)
+        await session.flush()
+        await session.refresh(thread)
+        return thread
+
+    async def list_threads(
+        self,
+        session: AsyncSession,
+        *,
+        user_id: uuid.UUID,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[Thread]:
+        result = await session.execute(
+            select(Thread)
+            .where(Thread.user_id == user_id)
+            .order_by(Thread.updated_at.desc(), Thread.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        return list(result.scalars().all())
+
+
+
     async def get_by_id(
         self,
         session: AsyncSession,
@@ -174,6 +222,24 @@ class ThreadRepository:
         )
         return result.scalar_one_or_none() is not None
 
+    async def lock_owned_thread(
+        self,
+        session: AsyncSession,
+        *,
+        id: uuid.UUID,
+        user_id: uuid.UUID,
+    ) -> Thread | None:
+        result = await session.execute(
+            select(Thread)
+            .where(
+                Thread.id == id,
+                Thread.user_id == user_id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return result.scalar_one_or_none()
+
     async def acquire(
         self,
         session: AsyncSession,
@@ -201,6 +267,62 @@ class ThreadRepository:
 
 class ApprovalRepository:
     """Persist sensitive proposals within an owned thread transaction."""
+
+    async def count_current_approvals(
+        self,
+        session: AsyncSession,
+        *,
+        thread_id: uuid.UUID,
+        user_id: uuid.UUID,
+        run_id: uuid.UUID,
+    ) -> int:
+        result = await session.execute(
+            select(func.count(Approval.id))
+            .join(Thread, Approval.thread_id == Thread.id)
+            .where(
+                Thread.id == thread_id,
+                Thread.user_id == user_id,
+                Thread.run_id == run_id,
+                Approval.run_id == run_id,
+            )
+        )
+        return result.scalar_one()
+
+    async def list_current_approvals(
+        self,
+        session: AsyncSession,
+        *,
+        thread_id: uuid.UUID,
+        user_id: uuid.UUID,
+        run_id: uuid.UUID,
+    ) -> list[tuple[Approval, ToolCall]]:
+        result = await session.execute(
+            select(Approval, ToolCall)
+            .join(
+                ToolCall,
+                Approval.tool_call_id == ToolCall.id,
+            )
+            .join(
+                Thread,
+                Approval.thread_id == Thread.id,
+            )
+            .where(
+                Thread.id == thread_id,
+                Thread.user_id == user_id,
+                Thread.run_id == run_id,
+                Approval.thread_id == thread_id,
+                Approval.user_id == user_id,
+                Approval.run_id == run_id,
+                ToolCall.thread_id == thread_id,
+                ToolCall.user_id == user_id,
+            )
+            .order_by(Approval.id)
+        )
+
+        return [
+            (approval, tool_call)
+            for approval, tool_call in result.all()
+        ]
 
     async def record_interruption(
         self,

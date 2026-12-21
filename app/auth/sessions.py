@@ -4,7 +4,7 @@ import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select, update
+from sqlalchemy import select, update, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import AuthSession
@@ -55,6 +55,27 @@ async def create_session(
     return raw_token, new_session
 
 
+async def _lock_token_family(
+    session: AsyncSession,
+    token_hash: str,
+) -> None:
+    family_id = await session.scalar(
+        select(AuthSession.family_id).where(
+            AuthSession.token_hash == token_hash
+        )
+    )
+
+    if family_id is not None:
+        lock_key = int.from_bytes(
+            family_id.bytes[:8],
+            byteorder="big",
+            signed=True,
+        )
+
+        await session.execute(
+            select(func.pg_advisory_xact_lock(lock_key))
+        )
+
 async def consume_session(
     session: AsyncSession,
     *,
@@ -66,9 +87,13 @@ async def consume_session(
     If a revoked token is presented, triggers family revocation (theft detection).
     """
     token_hash = _hash_token(raw_token)
+    await _lock_token_family(session, token_hash)
 
     result = await session.execute(
-        select(AuthSession).where(AuthSession.token_hash == token_hash)
+        select(AuthSession)
+        .where(AuthSession.token_hash == token_hash)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     row = result.scalar_one_or_none()
 
@@ -124,3 +149,28 @@ async def revoke_family(
         )
     )
     await session.flush()
+
+async def logout_session(
+    session: AsyncSession,
+    *,
+    raw_token: str,
+) -> None:
+    await _lock_token_family(session, _hash_token(raw_token))
+
+    result = await session.execute(
+        select(AuthSession)
+        .where(
+            AuthSession.token_hash == _hash_token(raw_token)
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+    row = result.scalar_one_or_none()
+
+    if row is not None:
+        await revoke_family(
+            session,
+            family_id=row.family_id,
+            reason="logout",
+        )

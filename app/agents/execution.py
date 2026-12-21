@@ -1,3 +1,4 @@
+from app.agents.history import assistant_response
 from uuid import UUID, uuid4
 from langgraph.types import Command
 
@@ -159,6 +160,9 @@ async def invoke_thread(
         return {
             "thread_id": str(thread_id),
             "status": "idle",
+            "assistant_response": assistant_response(
+                result.get("messages", [])
+            ),
         }
 
     except Exception:
