@@ -1,3 +1,4 @@
+import datetime as demo_datetime
 from unittest.mock import AsyncMock
 
 import pytest
@@ -89,6 +90,8 @@ async def test_invoke_kill_switch(
     from app.main import app
 
     owner = User(
+        is_demo=True,
+        demo_expires_at=(demo_datetime.datetime.now(demo_datetime.timezone.utc) + demo_datetime.timedelta(hours=24)),
         email=f"{uuid4()}@example.test",
         password_hash="test-only",
     )

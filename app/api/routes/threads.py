@@ -11,6 +11,7 @@ from app.agents.graph import compile_agent_graph
 from app.api.deps import get_current_user
 from app.checkpointer.postgres_saver import get_checkpointer
 from app.core.config import settings
+from app.core.demo_access import require_demo_access
 from app.core.feature_flags import require_invokes_enabled
 from app.core.idempotency import (
     find_replay,
@@ -64,6 +65,8 @@ async def invoke(
             status_code=404,
             detail={"code": "thread_not_found"},
         )
+
+    await require_demo_access(session, current_user)
 
     idempotency_scope = {
         "user_id": current_user,

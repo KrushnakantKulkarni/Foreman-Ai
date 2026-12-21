@@ -1,3 +1,4 @@
+import datetime as demo_datetime
 import json
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -161,6 +162,8 @@ async def test_automatic_rag_execution(
 
     async with setup_and_teardown_db() as session:
         owner = User(
+            is_demo=True,
+            demo_expires_at=(demo_datetime.datetime.now(demo_datetime.timezone.utc) + demo_datetime.timedelta(hours=24)),
             email=f"{uuid4()}@example.test",
             password_hash="test-only",
         )
@@ -428,6 +431,8 @@ async def test_sensitive_http_execution_loop(
 
     async with setup_and_teardown_db() as session:
         owner = User(
+            is_demo=True,
+            demo_expires_at=(demo_datetime.datetime.now(demo_datetime.timezone.utc) + demo_datetime.timedelta(hours=24)),
             email=f"{uuid4()}@example.test",
             password_hash="test-only",
         )

@@ -1,3 +1,4 @@
+import datetime as demo_datetime
 import asyncio
 from uuid import uuid4
 
@@ -15,6 +16,8 @@ from app.db.models import User, Agent, Thread
 @pytest.fixture
 async def request_scope(db_session):
     user = User(
+        is_demo=True,
+        demo_expires_at=(demo_datetime.datetime.now(demo_datetime.timezone.utc) + demo_datetime.timedelta(hours=24)),
         email=f"{uuid4()}@example.test",
         password_hash="test-only",
     )

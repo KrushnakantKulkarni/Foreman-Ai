@@ -1,3 +1,4 @@
+import datetime as demo_datetime
 import asyncio
 import uuid
 from unittest.mock import AsyncMock
@@ -29,6 +30,8 @@ async def owned_thread(setup_and_teardown_db):
 
     async with factory() as session:
         user = User(
+            is_demo=True,
+            demo_expires_at=(demo_datetime.datetime.now(demo_datetime.timezone.utc) + demo_datetime.timedelta(hours=24)),
             email=f"{uuid.uuid4()}@example.test",
             password_hash="test-only",
         )

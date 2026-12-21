@@ -1,6 +1,11 @@
 import uuid
 
-from fastapi import Header, HTTPException, status
+from fastapi import Depends, Header, HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db.models import User
+from app.db.session import get_session
 from jose import ExpiredSignatureError, JWTError
 
 from app.auth.tokens import decode_access_token
@@ -47,3 +52,21 @@ async def get_current_user(
         raise _unauthorized()
     except ValueError:
         raise _unauthorized()
+
+async def require_owner(
+    current_user: uuid.UUID = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> uuid.UUID:
+    is_owner = await session.scalar(
+        select(User.is_owner).where(
+            User.id == current_user
+        )
+    )
+
+    if is_owner is not True:
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "owner_required"},
+        )
+
+    return current_user

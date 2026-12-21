@@ -19,6 +19,7 @@ from app.tools.audit import initialize_audit
 from fastapi import FastAPI, HTTPException
 from app.api.routes import agents as agents_router
 from app.api.routes import threads as threads_router
+from app.api.routes import demo_requests
 
 # 1. Lifespan: Runs when the app starts and stops
 @asynccontextmanager
@@ -64,6 +65,7 @@ app = FastAPI(
 app.include_router(auth.router)
 app.include_router(agents_router.router)
 app.include_router(threads_router.router)
+app.include_router(demo_requests.router)
 app.middleware("http")(csrf_middleware)
 app.middleware("http")(request_id_middleware)
 @app.exception_handler(StarletteHTTPException)

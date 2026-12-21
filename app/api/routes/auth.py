@@ -1,3 +1,4 @@
+from pydantic import ConfigDict
 from pydantic import field_validator
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -262,6 +263,8 @@ async def refresh(
 # ─────────────────────────────────────────────────────────────
 
 class RegisterRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     email: EmailStr = Field(max_length=255)
     password: str = Field(min_length=12, max_length=72)
 
