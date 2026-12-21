@@ -1,3 +1,4 @@
+import datetime as demo_datetime
 import asyncio
 import uuid
 from unittest.mock import AsyncMock
@@ -29,6 +30,8 @@ async def owned_thread(setup_and_teardown_db):
 
     async with factory() as session:
         user = User(
+            is_demo=True,
+            demo_expires_at=(demo_datetime.datetime.now(demo_datetime.timezone.utc) + demo_datetime.timedelta(hours=24)),
             email=f"{uuid.uuid4()}@example.test",
             password_hash="test-only",
         )
@@ -454,7 +457,7 @@ async def test_invoke_http_status(
         )
 
         assert response.status_code == expected_status
-        assert response.json() == {"code": expected_code}
+        assert response.json()["code"] == expected_code
 
         async with AsyncSessionLocal() as session:
             thread = await session.get(Thread, thread_id)
@@ -492,7 +495,7 @@ async def test_invoke_rejects_foreign_owner(client, owned_thread):
         )
 
         assert response.status_code == 404
-        assert response.json() == {"code": "thread_not_found"}
+        assert response.json()["code"] == "thread_not_found"
 
     finally:
         app.dependency_overrides.pop(get_current_user, None)

@@ -117,7 +117,32 @@ async def test_02_and_03_no_enumeration(client: AsyncClient, valid_user: dict):
 
     assert wrong_pw.status_code == 401
     assert missing.status_code == 401
-    assert wrong_pw.json() == missing.json() == {"code": "invalid_credentials"}
+    wrong_body = wrong_pw.json()
+    missing_body = missing.json()
+
+    assert wrong_pw.status_code == missing.status_code == 401
+
+    for response, body in (
+        (wrong_pw, wrong_body),
+        (missing, missing_body),
+    ):
+        assert body["code"] == "invalid_credentials"
+        assert body["status"] == 401
+        assert body["type"] == "about:blank"
+        assert body["request_id"] == response.headers["X-Request-ID"]
+        assert body["instance"] == f"urn:uuid:{body['request_id']}"
+
+    assert wrong_body["request_id"] != missing_body["request_id"]
+
+    correlation_fields = {"request_id", "instance"}
+
+    assert {
+        k: v for k, v in wrong_body.items()
+        if k not in correlation_fields
+    } == {
+        k: v for k, v in missing_body.items()
+        if k not in correlation_fields
+    }
 
 @pytest.mark.asyncio
 async def test_04_lockout_after_five_failures(client: AsyncClient, valid_user: dict):
@@ -127,7 +152,7 @@ async def test_04_lockout_after_five_failures(client: AsyncClient, valid_user: d
 
     response = await client.post("/auth/login", json={"email": valid_user["email"], "password": "Wrong!"})
     assert response.status_code == 401
-    assert response.json() == {"code": "account_locked"}
+    assert response.json()["code"] == "account_locked"
     assert int(response.headers.get("Retry-After", "0")) > 0
 
 @pytest.mark.asyncio
@@ -193,4 +218,4 @@ async def test_07_missing_csrf_on_refresh(client: AsyncClient, valid_user: dict)
         # Intentionally omitting X-CSRF-Token header
     )
     assert response.status_code == 401
-    assert response.json() == {"code": "csrf_failed"}
+    assert response.json()["code"] == "csrf_failed"

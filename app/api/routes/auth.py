@@ -1,3 +1,5 @@
+from pydantic import ConfigDict
+from pydantic import field_validator
 import secrets
 from datetime import datetime, timedelta, timezone
 from math import ceil
@@ -19,6 +21,7 @@ from app.auth.tokens import create_access_token
 from app.db.models import LoginAttempt, User
 from app.db.repository import UserRepository
 from app.db.session import get_session
+from app.core.rate_limiter import client_identity, enforce_rate_limit
 
 # Initialize the repository choke point
 user_repo = UserRepository()
@@ -28,8 +31,16 @@ user_repo = UserRepository()
 # ─────────────────────────────────────────────────────────────
 
 class LoginRequest(BaseModel):
-    email: EmailStr
-    password: str
+    email: EmailStr = Field(max_length=255)
+    password: str = Field(min_length=1, max_length=72)
+
+    @field_validator("password")
+    @classmethod
+    def validate_password_bytes(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > 72:
+            raise ValueError("Password exceeds byte limit")
+        return value
+
 
 # ─────────────────────────────────────────────────────────────
 # Constants
@@ -53,6 +64,10 @@ async def login(
     response: Response,
     session: AsyncSession = Depends(get_session),
 ):
+    await enforce_rate_limit(
+        "login", client_identity(request), limit=5
+    )
+
     now = datetime.now(timezone.utc)
     lockout_window = now - timedelta(minutes=LOCKOUT_WINDOW_MINUTES)
     client_ip = request.client.host if request.client else None
@@ -248,15 +263,30 @@ async def refresh(
 # ─────────────────────────────────────────────────────────────
 
 class RegisterRequest(BaseModel):
-    email: EmailStr
-    password: str = Field(min_length=12)
+    model_config = ConfigDict(extra="forbid")
+
+    email: EmailStr = Field(max_length=255)
+    password: str = Field(min_length=12, max_length=72)
+
+    @field_validator("password")
+    @classmethod
+    def validate_password_bytes(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > 72:
+            raise ValueError("Password exceeds byte limit")
+        return value
+
 
 
 @router.post("/register", status_code=status.HTTP_201_CREATED)
 async def register(
     payload: RegisterRequest,
+    request: Request,
     session: AsyncSession = Depends(get_session),
 ):
+    await enforce_rate_limit(
+        "register", client_identity(request), limit=3
+    )
+
     # 1. Check if user already exists
     result = await session.execute(select(User).where(User.email == payload.email))
     if result.scalar_one_or_none():

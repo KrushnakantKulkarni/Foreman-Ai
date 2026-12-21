@@ -1,8 +1,11 @@
 import secrets
+from uuid import uuid4
+
+from app.core.observability import request_id_var
 from collections.abc import Awaitable, Callable
 
 from fastapi import Request, Response
-from fastapi.responses import JSONResponse
+from app.core.errors import problem_response
 
 
 CSRF_COOKIE_NAME = "csrf_token"
@@ -31,9 +34,22 @@ async def csrf_middleware(
         or not header_token
         or not secrets.compare_digest(cookie_token, header_token)
     ):
-        return JSONResponse(
+        return problem_response(
+            request,
             status_code=401,
-            content={"code": "csrf_failed"},
+            code="csrf_failed",
         )
 
     return await call_next(request)
+
+async def request_id_middleware(request: Request, call_next):
+    request_id = str(uuid4())
+    request.state.request_id = request_id
+    token = request_id_var.set(request_id)
+
+    try:
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = request_id
+        return response
+    finally:
+        request_id_var.reset(token)

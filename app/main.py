@@ -5,13 +5,21 @@ from fastapi.responses import JSONResponse
 import structlog
 from fastapi import FastAPI
 
-from app.api.middleware import csrf_middleware
+from app.api.middleware import csrf_middleware, request_id_middleware
+from app.core.observability import (
+    initialize_observability,
+    shutdown_observability,
+)
 from app.api.routes import auth
 from app.core.config import settings
+from app.core.errors import problem_response
+from app.core.cors import configure_cors
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.tools.audit import initialize_audit
 from fastapi import FastAPI, HTTPException
 from app.api.routes import agents as agents_router
 from app.api.routes import threads as threads_router
+from app.api.routes import demo_requests
 
 # 1. Lifespan: Runs when the app starts and stops
 @asynccontextmanager
@@ -35,7 +43,12 @@ async def lifespan(app: FastAPI):
     
     initialize_audit()
 
-    yield  # The app runs while paused here
+    initialize_observability()
+
+    try:
+        yield
+    finally:
+        shutdown_observability()
     
     logger.info("app_shutting_down")
 
@@ -52,37 +65,59 @@ app = FastAPI(
 app.include_router(auth.router)
 app.include_router(agents_router.router)
 app.include_router(threads_router.router)
+app.include_router(demo_requests.router)
 app.middleware("http")(csrf_middleware)
-@app.exception_handler(HTTPException)
+app.middleware("http")(request_id_middleware)
+@app.exception_handler(StarletteHTTPException)
 async def http_exception_handler(request, exc):
-    """Blueprint §8.3: return error codes at the top level, not wrapped in 'detail'."""
-    from fastapi.responses import JSONResponse
+    code = f"http_{exc.status_code}"
+
     if isinstance(exc.detail, dict):
-        return JSONResponse(
-            status_code=exc.status_code,
-            content=exc.detail,
-            headers=exc.headers,
-        )
-    return JSONResponse(
+        candidate = exc.detail.get("code")
+
+        if isinstance(candidate, str):
+            code = candidate
+
+    return problem_response(
+        request,
         status_code=exc.status_code,
-        content={"detail": exc.detail},
+        code=code,
         headers=exc.headers,
     )
+
+
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request, exc):
     errors = [
         {
             "type": error["type"],
-            "loc": error["loc"],
-            "msg": error["msg"],
+            "loc": (
+                error["loc"][:1]
+                if error["type"] == "extra_forbidden"
+                else error["loc"]
+            ),
+            "msg": "Invalid input",
         }
         for error in exc.errors()
     ]
 
-    return JSONResponse(
+    return problem_response(
+        request,
         status_code=422,
-        content={"detail": errors},
+        code="validation_error",
+        errors=errors,
     )
+
+
+@app.exception_handler(Exception)
+async def unexpected_exception_handler(request, exc):
+    return problem_response(
+        request,
+        status_code=500,
+        code="internal_server_error",
+    )
+
+
 # 4. Health Check
 @app.get("/health", tags=["Monitoring"])
 async def health_check():
@@ -93,3 +128,9 @@ async def health_check():
 @app.get("/ready", tags=["Monitoring"])
 async def readiness_check():
     return {"status": "ready"}
+
+# Outer CORS wrapper includes unhandled error responses.
+application = configure_cors(
+    app,
+    settings.cors_allowed_origins,
+)
