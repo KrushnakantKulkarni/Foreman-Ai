@@ -238,7 +238,16 @@ async def test_http_idempotency(
 
     monkeypatch.setattr(threads, "get_checkpointer", factory)
     monkeypatch.setattr(threads, "OpenAIAdapter", Mock())
-    monkeypatch.setattr(threads, "compile_agent_graph", Mock())
+    graph = Mock()
+    graph.aget_state = AsyncMock(
+        return_value=Mock(values={})
+    )
+
+    monkeypatch.setattr(
+        threads,
+        "compile_agent_graph",
+        Mock(return_value=graph),
+    )
 
     monkeypatch.setattr(settings, "openai_api_key", "test-only")
     monkeypatch.setattr(settings, "llm_model", "test-model")
