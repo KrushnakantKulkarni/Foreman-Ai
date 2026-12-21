@@ -1,3 +1,4 @@
+import datetime as demo_datetime
 import json
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -16,6 +17,50 @@ from app.llm.gateway import LLMGateway
 from app.llm.models import LLMResponse, ToolCall, Usage
 from app.main import app
 from app.tools.rag_tool import RAGTool
+
+
+@pytest.fixture
+def trace_exporter(monkeypatch):
+    from langfuse import Langfuse
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    from app.core import observability
+
+    from langfuse._client import span_processor
+
+    monkeypatch.setattr(
+        span_processor,
+        "OTLPSpanExporter",
+        lambda **kwargs: InMemorySpanExporter(),
+    )
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+
+    provider.add_span_processor(
+        SimpleSpanProcessor(exporter)
+    )
+
+    sdk = Langfuse(
+        public_key=f"pk-lf-foreman-test-{uuid4()}",
+        secret_key="sk-lf-foreman-test",
+        base_url="http://127.0.0.1:1",
+        tracer_provider=provider,
+        timeout=1,
+    )
+
+    monkeypatch.setattr(settings, "langfuse_enabled", True)
+    monkeypatch.setattr(observability, "_client", sdk)
+
+    try:
+        yield exporter
+    finally:
+        sdk.shutdown()
+        provider.shutdown()
 
 
 @pytest.fixture(scope="module")
@@ -109,6 +154,7 @@ async def test_automatic_rag_execution(
     setup_and_teardown_db,
     monkeypatch,
     audit_mode,
+    trace_exporter,
 ):
     # FR-096, FR-097, FR-098, FR-102
 
@@ -116,6 +162,8 @@ async def test_automatic_rag_execution(
 
     async with setup_and_teardown_db() as session:
         owner = User(
+            is_demo=True,
+            demo_expires_at=(demo_datetime.datetime.now(demo_datetime.timezone.utc) + demo_datetime.timedelta(hours=24)),
             email=f"{uuid4()}@example.test",
             password_hash="test-only",
         )
@@ -180,6 +228,14 @@ async def test_automatic_rag_execution(
         ],
     )
 
+    import asyncio
+
+    async def delayed_chat(*args, **kwargs):
+        await asyncio.sleep(0.02)
+        return gateway.chat.return_value
+
+    gateway.chat.side_effect = delayed_chat
+
     embedder = AsyncMock(return_value=vector)
 
     def make_rag_tool(api_key):
@@ -224,6 +280,65 @@ async def test_automatic_rag_execution(
         )
 
         assert approval_count == 0
+
+    spans = trace_exporter.get_finished_spans()
+    observations = {span.name: span for span in spans}
+
+    expected = {
+        "foreman.invoke",
+        "llm.chat",
+        "search_knowledge_base",
+    }
+
+    assert expected.issubset(observations)
+
+    root = observations["foreman.invoke"]
+    generation = observations["llm.chat"]
+    tool = observations["search_knowledge_base"]
+
+    assert root.parent is None
+
+    for child in (generation, tool):
+        assert child.context.trace_id == root.context.trace_id
+        assert child.parent.span_id == root.context.span_id
+
+    root_attributes = str(dict(root.attributes))
+
+    for identifier in (
+        response.headers["X-Request-ID"],
+        user_id,
+        thread_id,
+        run_id,
+    ):
+        assert str(identifier) in root_attributes
+
+    exported = " ".join(
+        span.to_json() for span in spans
+    )
+
+    for private_value in (
+        "Search knowledge",
+        "Owned knowledge",
+        "Foreign confidential knowledge",
+        "owned.txt",
+        "foreign.txt",
+        "test-key",
+    ):
+        assert private_value not in exported
+
+    assert "mock-model" in str(dict(generation.attributes))
+
+    usage = json.loads(
+        generation.attributes["langfuse.observation.usage_details"]
+    )
+
+    assert usage == {
+        "input": 10,
+        "output": 5,
+        "total": 15,
+    }
+
+    assert generation.end_time > generation.start_time
 
     cp = await setup_checkpointer()
 
@@ -304,6 +419,7 @@ async def test_sensitive_http_execution_loop(
     audit_mode,
     decision,
     failed_event,
+    trace_exporter,
 ):
     # FR-099, FR-100, FR-101, FR-102
 
@@ -315,6 +431,8 @@ async def test_sensitive_http_execution_loop(
 
     async with setup_and_teardown_db() as session:
         owner = User(
+            is_demo=True,
+            demo_expires_at=(demo_datetime.datetime.now(demo_datetime.timezone.utc) + demo_datetime.timedelta(hours=24)),
             email=f"{uuid4()}@example.test",
             password_hash="test-only",
         )
@@ -410,6 +528,31 @@ async def test_sensitive_http_execution_loop(
         approval_id = UUID(pending["approval_ids"][0])
 
         handler.assert_not_awaited()
+
+        invoke_spans = trace_exporter.get_finished_spans()
+        observations = {span.name: span for span in invoke_spans}
+
+        assert "foreman.invoke" in observations
+        assert "llm.chat" in observations
+        assert "send_email" not in observations
+
+        invoke_root = observations["foreman.invoke"]
+        generation = observations["llm.chat"]
+
+        assert generation.context.trace_id == invoke_root.context.trace_id
+        assert generation.parent.span_id == invoke_root.context.span_id
+
+        attributes = str(dict(invoke_root.attributes))
+
+        for identifier in (
+            invoked.headers["X-Request-ID"],
+            user_id,
+            thread_id,
+            run_id,
+        ):
+            assert str(identifier) in attributes
+
+        trace_exporter.clear()
 
         async with setup_and_teardown_db() as session:
             thread = await session.get(Thread, thread_id)
@@ -524,14 +667,115 @@ async def test_sensitive_http_execution_loop(
 
             gateway.chat.assert_awaited_once()
 
+            spans = trace_exporter.get_finished_spans()
+
+            tool_spans = [
+                span for span in spans
+                if span.name == "send_email"
+            ]
+
+            assert len(tool_spans) == (
+                0 if failed_event == "SESSION_OPEN" else 1
+            )
+
+            assert not any(
+                span.name == "llm.chat" for span in spans
+            )
+
+            exported = " ".join(span.to_json() for span in spans)
+
+            for private_value in arguments.values():
+                assert private_value not in exported
+
             return
+
+        replay_headers = {
+            "Idempotency-Key": str(uuid4())
+        }
 
         resumed = await client.post(
             f"/threads/{thread_id}/resume",
             json=payload,
+            headers=replay_headers,
         )
 
         assert resumed.status_code == 200
+
+        replayed = await client.post(
+            f"/threads/{thread_id}/resume",
+            json=payload,
+            headers=replay_headers,
+        )
+
+        assert replayed.status_code == 200
+        assert replayed.json() == resumed.json()
+
+        if decision:
+            handler.assert_awaited_once_with(**arguments)
+        else:
+            handler.assert_not_awaited()
+
+        gateway.chat.assert_awaited_once()
+
+        conflict = await client.post(
+            f"/threads/{thread_id}/resume",
+            json={**payload, "decision": not decision},
+            headers=replay_headers,
+        )
+
+        assert conflict.status_code == 409
+        assert conflict.json()["code"] == "idempotency_conflict"
+
+        spans = trace_exporter.get_finished_spans()
+        observations = {span.name: span for span in spans}
+
+        assert "foreman.resume" in observations
+        assert "llm.chat" not in observations
+
+        resume_root = observations["foreman.resume"]
+
+        assert resume_root.parent is None
+        assert resume_root.context.trace_id != invoke_root.context.trace_id
+
+        assert (
+            resumed.headers["X-Request-ID"]
+            != invoked.headers["X-Request-ID"]
+        )
+
+        attributes = str(dict(resume_root.attributes))
+
+        for identifier in (
+            resumed.headers["X-Request-ID"],
+            user_id,
+            thread_id,
+            run_id,
+        ):
+            assert str(identifier) in attributes
+
+        tool_spans = [
+            span for span in spans
+            if span.name == "send_email"
+        ]
+
+        assert len(tool_spans) == int(decision)
+
+        if decision:
+            tool = tool_spans[0]
+
+            assert tool.context.trace_id == resume_root.context.trace_id
+            assert tool.parent.span_id == resume_root.context.span_id
+
+        exported = " ".join(
+            span.to_json() for span in (*invoke_spans, *spans)
+        )
+
+        for private_value in (
+            *arguments.values(),
+            "Send a test email",
+            "test-key",
+        ):
+            assert private_value not in exported
+
         assert resumed.json() == {
             "thread_id": str(thread_id),
             "status": "idle",

@@ -14,7 +14,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-foreman}
     ports:
       # Map host port 5432 to container port 5432 (so your local app can reach it)
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       # Persist database data even if the container restarts
       - postgres_data:/var/lib/postgresql/data
@@ -41,6 +41,13 @@ services:
       ENVIRONMENT: local
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-foreman}:${POSTGRES_PASSWORD:-foreman_password}@db:5432/${POSTGRES_DB:-foreman}
       LOG_LEVEL: DEBUG
+      SECRET_KEY: ${SECRET_KEY:?SECRET_KEY required}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      UPSTASH_REDIS_REST_URL: ${UPSTASH_REDIS_REST_URL:-}
+      UPSTASH_REDIS_REST_TOKEN: ${UPSTASH_REDIS_REST_TOKEN:-}
+      REDIS_TIMEOUT_SECONDS: ${REDIS_TIMEOUT_SECONDS:-3.0}
+      CORS_ALLOWED_ORIGINS: '${CORS_ALLOWED_ORIGINS:-[]}'
     ports:
       # Map host port 8000 to container port 8000
       - "8000:8000"

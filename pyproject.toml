@@ -23,6 +23,7 @@ dependencies = [
     "numpy>=2.4.6",
     "pgvector>=0.5.1",
     "rootsign==0.7.0",
+    "langfuse==3.15.0",
 ]
 
 [project.optional-dependencies]
