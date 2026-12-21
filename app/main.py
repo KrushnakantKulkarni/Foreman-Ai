@@ -8,8 +8,10 @@ from fastapi import FastAPI
 from app.api.middleware import csrf_middleware
 from app.api.routes import auth
 from app.core.config import settings
+from app.tools.audit import initialize_audit
 from fastapi import FastAPI, HTTPException
 from app.api.routes import agents as agents_router
+from app.api.routes import threads as threads_router
 
 # 1. Lifespan: Runs when the app starts and stops
 @asynccontextmanager
@@ -31,6 +33,8 @@ async def lifespan(app: FastAPI):
     logger = structlog.get_logger()
     logger.info("app_starting", environment=settings.environment)
     
+    initialize_audit()
+
     yield  # The app runs while paused here
     
     logger.info("app_shutting_down")
@@ -47,6 +51,7 @@ app = FastAPI(
 # 3. Register routes and middleware (MUST happen AFTER app is created)
 app.include_router(auth.router)
 app.include_router(agents_router.router)
+app.include_router(threads_router.router)
 app.middleware("http")(csrf_middleware)
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request, exc):

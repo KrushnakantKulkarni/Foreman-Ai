@@ -1,0 +1,74 @@
+import os
+from collections.abc import Awaitable, Callable
+from uuid import UUID
+
+import rootsign
+
+from app.core.config import settings
+
+
+async def execute_audited(
+    *,
+    tool_name: str,
+    handler: Callable[..., Awaitable],
+    arguments: dict,
+    user_id: UUID,
+    thread_id: UUID,
+    run_id: UUID,
+    approval_id: UUID | None = None,
+):
+    """Record sanitized evidence around an authorized tool execution."""
+
+    if not settings.audit_enabled:
+        return await handler(**arguments)
+
+    result = None
+
+    @rootsign.trace(tool_name=tool_name)
+    async def execute(
+        user_id: str,
+        thread_id: str,
+        run_id: str,
+        approval_id: str | None,
+    ):
+        nonlocal result
+
+        result = await handler(**arguments)
+
+        return {"status": "completed"}
+
+    async with rootsign.session(
+        user_id=str(user_id),
+        objective="Foreman authorized tool execution",
+    ):
+        await execute(
+            user_id=str(user_id),
+            thread_id=str(thread_id),
+            run_id=str(run_id),
+            approval_id=(
+                str(approval_id) if approval_id is not None else None
+            ),
+        )
+
+    return result
+
+
+
+def initialize_audit() -> None:
+    if not settings.audit_enabled:
+        return
+
+    os.environ["ROOTSIGN_BACKEND"] = "jsonl"
+    os.environ["ROOTSIGN_DATA_DIR"] = settings.audit_data_dir
+    os.environ["ROOTSIGN_ON_RECORD_LOSS"] = "fail"
+
+    rootsign.init(
+        agent="foreman",
+        environment="development",
+        framework="langgraph",
+        risk_tier="high",
+        permitted_tools=[
+            "search_knowledge_base",
+            "send_email",
+        ],
+    )
