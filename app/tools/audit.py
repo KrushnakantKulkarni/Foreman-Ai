@@ -5,6 +5,7 @@ from uuid import UUID
 import rootsign
 
 from app.core.config import settings
+from app.core.observability import observe
 
 
 async def execute_audited(
@@ -19,8 +20,12 @@ async def execute_audited(
 ):
     """Record sanitized evidence around an authorized tool execution."""
 
+    async def execute_handler():
+        with observe(tool_name, as_type="tool"):
+            return await handler(**arguments)
+
     if not settings.audit_enabled:
-        return await handler(**arguments)
+        return await execute_handler()
 
     result = None
 
@@ -33,7 +38,7 @@ async def execute_audited(
     ):
         nonlocal result
 
-        result = await handler(**arguments)
+        result = await execute_handler()
 
         return {"status": "completed"}
 

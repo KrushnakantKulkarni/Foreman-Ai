@@ -9,6 +9,11 @@ class Settings(BaseSettings):
     openai_api_key: str | None = None
     llm_model: str | None = None
 
+    langfuse_enabled: bool = False
+    langfuse_public_key: str | None = None
+    langfuse_secret_key: str | None = None
+    langfuse_host: str = "https://cloud.langfuse.com"
+
     audit_enabled: bool = False
     audit_data_dir: str = "~/.foreman/audit"
 

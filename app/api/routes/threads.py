@@ -10,6 +10,7 @@ from app.agents.graph import compile_agent_graph
 from app.api.deps import get_current_user
 from app.checkpointer.postgres_saver import get_checkpointer
 from app.core.config import settings
+from app.core.observability import observe, execution_metadata
 from app.db.repository import AgentRepository, ThreadRepository
 from app.db.session import get_session
 from app.llm.openai_adapter import OpenAIAdapter
@@ -119,14 +120,19 @@ async def invoke(
                 ),
             )
 
-        return await invoke_thread(
-            session,
-            thread_id=thread_id,
-            user_id=current_user,
-            message=payload.message,
-            graph_factory=graph_factory,
-            run_id=run_id,
-        )
+        with observe(
+            "foreman.invoke",
+            as_type="agent",
+            metadata=execution_metadata(current_user, thread_id, run_id),
+        ):
+            return await invoke_thread(
+                session,
+                thread_id=thread_id,
+                user_id=current_user,
+                message=payload.message,
+                graph_factory=graph_factory,
+                run_id=run_id,
+            )
 
     finally:
         await checkpointer.close()
@@ -160,6 +166,14 @@ async def resume_agent_thread(
             detail={"code": "thread_not_found"},
         )
 
+    if thread.run_id != request.run_id:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "approval_not_resumable"},
+        )
+
+    trusted_run_id = thread.run_id
+
     await session.rollback()
 
     checkpointer = get_checkpointer()
@@ -171,15 +185,20 @@ async def resume_agent_thread(
             checkpointer.saver,
         )
 
-        return await resume_thread(
-            session,
-            thread_id=thread_id,
-            user_id=user_id,
-            run_id=request.run_id,
-            approval_ids=request.approval_ids,
-            decision=request.decision,
-            graph=graph,
-        )
+        with observe(
+            "foreman.resume",
+            as_type="agent",
+            metadata=execution_metadata(user_id, thread_id, trusted_run_id),
+        ):
+            return await resume_thread(
+                session,
+                thread_id=thread_id,
+                user_id=user_id,
+                run_id=request.run_id,
+                approval_ids=request.approval_ids,
+                decision=request.decision,
+                graph=graph,
+            )
 
     finally:
         await checkpointer.close()

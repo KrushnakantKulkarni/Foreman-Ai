@@ -5,7 +5,11 @@ from fastapi.responses import JSONResponse
 import structlog
 from fastapi import FastAPI
 
-from app.api.middleware import csrf_middleware
+from app.api.middleware import csrf_middleware, request_id_middleware
+from app.core.observability import (
+    initialize_observability,
+    shutdown_observability,
+)
 from app.api.routes import auth
 from app.core.config import settings
 from app.tools.audit import initialize_audit
@@ -35,7 +39,12 @@ async def lifespan(app: FastAPI):
     
     initialize_audit()
 
-    yield  # The app runs while paused here
+    initialize_observability()
+
+    try:
+        yield
+    finally:
+        shutdown_observability()
     
     logger.info("app_shutting_down")
 
@@ -53,6 +62,7 @@ app.include_router(auth.router)
 app.include_router(agents_router.router)
 app.include_router(threads_router.router)
 app.middleware("http")(csrf_middleware)
+app.middleware("http")(request_id_middleware)
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request, exc):
     """Blueprint §8.3: return error codes at the top level, not wrapped in 'detail'."""
@@ -83,6 +93,23 @@ async def validation_exception_handler(request, exc):
         status_code=422,
         content={"detail": errors},
     )
+@app.exception_handler(Exception)
+async def unexpected_exception_handler(request, exc):
+    request_id = getattr(request.state, "request_id", None)
+
+    headers = (
+        {"X-Request-ID": request_id}
+        if request_id is not None
+        else {}
+    )
+
+    return JSONResponse(
+        status_code=500,
+        content={"code": "internal_server_error"},
+        headers=headers,
+    )
+
+
 # 4. Health Check
 @app.get("/health", tags=["Monitoring"])
 async def health_check():

@@ -14,6 +14,7 @@ from app.agents.state import (
 )
 from langgraph.types import interrupt
 
+from app.core.observability import observe, update_observation
 from app.llm.gateway import LLMGateway
 from app.llm.models import LLMRequest, Message
 from app.tools.registry import ToolExecutionError, ToolExecutor
@@ -68,7 +69,18 @@ async def agent_node(
         model=model,
     )
 
-    response = await gateway.chat(request)
+    with observe("llm.chat", as_type="generation", model=model) as generation:
+        response = await gateway.chat(request)
+
+        update_observation(
+            generation,
+            model=response.model,
+            usage_details={
+                "input": response.usage.prompt_tokens,
+                "output": response.usage.completion_tokens,
+                "total": response.usage.total_tokens,
+            },
+        )
 
     answer = AIMessage(
         content=response.content,
