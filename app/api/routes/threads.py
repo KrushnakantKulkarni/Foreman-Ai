@@ -620,7 +620,9 @@ async def resume_agent_thread(
 
     if idempotency_key is not None:
         replay = await reserve_request(
-            session, **idempotency_scope
+            session,
+            **idempotency_scope,
+            commit=False,
         )
         if replay is not None:
             return replay

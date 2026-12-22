@@ -426,3 +426,230 @@ async def test_invalid_provider_proposal_fails_closed(
     sdk.messages.create.assert_awaited_once()
     anthropic.assert_called_once()
     openai.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", [True, False])
+async def test_resume_conflict_does_not_leave_pending_reservation(
+    client, db_session, owned_api_thread,
+    provider_clients, decision
+):
+    from app.db.models import IdempotencyKey
+
+    headers, thread_id = owned_api_thread
+    anthropic, sdk, openai = provider_clients
+
+    sdk.messages.create.return_value = native_response(
+        SimpleNamespace(
+            type="tool_use",
+            id="toolu_resume_conflict_001",
+            name="send_email",
+            input=EMAIL_ARGS.copy(),
+        )
+    )
+
+    invoked = await client.post(
+        f"/threads/{thread_id}/invoke",
+        headers=headers,
+        json={"message": "Send a simulated email"},
+    )
+
+    assert invoked.status_code == 200, invoked.text
+
+    result = invoked.json()
+
+    assert result["status"] == "waiting_approval"
+    assert len(result["approval_ids"]) == 1
+
+    payload = {
+        "run_id": result["run_id"],
+        "approval_ids": result["approval_ids"],
+        "decision": decision,
+    }
+
+    resume_headers = {
+        **headers,
+        "Idempotency-Key": str(uuid4()),
+    }
+
+    url = f"/threads/{thread_id}/resume"
+
+    resumed = await client.post(
+        url,
+        headers=resume_headers,
+        json=payload,
+    )
+
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["status"] == "idle"
+
+    duplicate_headers = {
+        **headers,
+        "Idempotency-Key": str(uuid4()),
+    }
+
+    duplicate = await client.post(
+        url,
+        headers=duplicate_headers,
+        json={**payload, "decision": True},
+    )
+
+    assert duplicate.status_code == 409, duplicate.text
+    assert duplicate.json()["code"] == "thread_not_waiting"
+
+    await db_session.rollback()
+
+    records = (
+        await db_session.execute(
+            select(
+                IdempotencyKey.operation,
+                IdempotencyKey.status,
+            ).where(
+                IdempotencyKey.thread_id == thread_id
+            )
+        )
+    ).all()
+
+    assert sorted(records) == [
+        ("invoke", "completed"),
+        ("resume", "completed"),
+    ], f"Unexpected idempotency records: {records}"
+
+    sdk.messages.create.assert_awaited_once()
+    openai.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_resume_reservation_survives_handler_failure(
+    client, db_session, owned_api_thread,
+    provider_clients, monkeypatch
+):
+    from httpx import ASGITransport, AsyncClient
+    from app.main import app
+    from app.db.models import IdempotencyKey
+
+    headers, thread_id = owned_api_thread
+    anthropic, sdk, openai = provider_clients
+
+    sdk.messages.create.return_value = native_response(
+        SimpleNamespace(
+            type="tool_use",
+            id="toolu_durability_001",
+            name="send_email",
+            input=EMAIL_ARGS.copy(),
+        )
+    )
+
+    original_get_tool = execution.get_tool
+
+    handler = AsyncMock(
+        side_effect=RuntimeError("Simulated uncertain execution")
+    )
+
+    def get_test_tool(name):
+        tool = original_get_tool(name)
+
+        if name == "send_email":
+            return replace(tool, handler=handler)
+
+        return tool
+
+    monkeypatch.setattr(execution, "get_tool", get_test_tool)
+
+    invoked = await client.post(
+        f"/threads/{thread_id}/invoke",
+        headers=headers,
+        json={"message": "Send a simulated email"},
+    )
+
+    assert invoked.status_code == 200, invoked.text
+
+    result = invoked.json()
+
+    assert result["status"] == "waiting_approval"
+    assert len(result["approval_ids"]) == 1
+
+    approval_id = UUID(result["approval_ids"][0])
+
+    payload = {
+        "run_id": result["run_id"],
+        "approval_ids": result["approval_ids"],
+        "decision": True,
+    }
+
+    resume_headers = {
+        **headers,
+        "Idempotency-Key": str(uuid4()),
+    }
+
+    url = f"/threads/{thread_id}/resume"
+
+    async with AsyncClient(
+        transport=ASGITransport(
+            app=app,
+            raise_app_exceptions=False,
+        ),
+        base_url="http://test",
+    ) as failure_client:
+
+        failed = await failure_client.post(
+            url,
+            headers=resume_headers,
+            json=payload,
+        )
+
+        assert failed.status_code == 500, failed.text
+
+        replay = await failure_client.post(
+            url,
+            headers=resume_headers,
+            json=payload,
+        )
+
+        assert replay.status_code == 409, replay.text
+        assert replay.json()["code"] == "idempotency_in_progress"
+
+        duplicate = await failure_client.post(
+            url,
+            headers={
+                **headers,
+                "Idempotency-Key": str(uuid4()),
+            },
+            json=payload,
+        )
+
+        assert duplicate.status_code == 409, duplicate.text
+        assert duplicate.json()["code"] == "thread_not_waiting"
+
+    await db_session.rollback()
+
+    approval = await db_session.get(Approval, approval_id)
+    call = await db_session.get(ToolCall, approval.tool_call_id)
+    thread = await db_session.get(Thread, thread_id)
+
+    assert approval.status == "approved"
+    assert approval.decided_at is not None
+    assert approval.execution_started_at is not None
+    assert approval.executed_at is None
+    assert call.result is None
+    assert thread.status == "running"
+
+    records = (
+        await db_session.execute(
+            select(
+                IdempotencyKey.operation,
+                IdempotencyKey.status,
+            ).where(
+                IdempotencyKey.thread_id == thread_id
+            )
+        )
+    ).all()
+
+    assert sorted(records) == [
+        ("invoke", "completed"),
+        ("resume", "pending"),
+    ], f"Unexpected idempotency records: {records}"
+
+    handler.assert_awaited_once_with(**EMAIL_ARGS)
+    sdk.messages.create.assert_awaited_once()
+    openai.assert_not_called()
