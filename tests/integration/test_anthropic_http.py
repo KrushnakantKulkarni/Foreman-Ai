@@ -1,0 +1,428 @@
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from uuid import UUID, uuid4
+
+import pytest
+from sqlalchemy import select
+
+from app.agents import execution
+from app.api.routes import threads
+from app.auth.tokens import create_access_token
+from app.core.config import settings
+from app.db.models import Approval, Thread, ToolCall, User
+from app.llm import anthropic_adapter
+from app.llm.models import LLMResponse, Usage
+
+
+EMAIL_ARGS = {
+    "to": "demo@example.com",
+    "subject": "Foreman integration",
+    "body": "Simulated email only.",
+}
+
+
+@pytest.fixture
+async def owned_api_thread(client, db_session):
+    user = User(
+        email=f"{uuid4()}@example.com",
+        password_hash="test-only",
+        is_owner=True,
+    )
+
+    db_session.add(user)
+    await db_session.commit()
+
+    headers = {
+        "Authorization": f"Bearer {create_access_token(user.id)}",
+        "Idempotency-Key": str(uuid4()),
+    }
+
+    agent = await client.post(
+        "/agents",
+        headers=headers,
+        json={
+            "name": "Anthropic Integration",
+            "instructions": "Answer briefly.",
+            "allowed_tools": ["send_email"],
+        },
+    )
+
+    assert agent.status_code == 201, agent.text
+
+    thread = await client.post(
+        "/threads",
+        headers=headers,
+        json={"agent_id": agent.json()["id"]},
+    )
+
+    assert thread.status_code == 201, thread.text
+
+    return headers, UUID(thread.json()["id"])
+
+
+@pytest.fixture
+def provider_clients(monkeypatch):
+    monkeypatch.setattr(settings, "llm_provider", "anthropic")
+    monkeypatch.setattr(settings, "anthropic_api_key", "test-key")
+    monkeypatch.setattr(settings, "openai_api_key", None)
+    monkeypatch.setattr(settings, "llm_model", "mock-model")
+
+    sdk = Mock()
+    sdk.messages.create = AsyncMock()
+
+    anthropic = Mock(return_value=sdk)
+    openai = Mock()
+
+    monkeypatch.setattr(
+        anthropic_adapter, "AsyncAnthropic", anthropic
+    )
+    monkeypatch.setattr(threads, "OpenAIAdapter", openai)
+
+    return anthropic, sdk, openai
+
+
+def native_response(*blocks):
+    return SimpleNamespace(
+        content=list(blocks),
+        model="mock-model",
+        usage=SimpleNamespace(
+            input_tokens=10,
+            output_tokens=5,
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_anthropic_text_invoke(
+    client, owned_api_thread, provider_clients
+):
+    headers, thread_id = owned_api_thread
+    anthropic, sdk, openai = provider_clients
+
+    sdk.messages.create.return_value = native_response(
+        SimpleNamespace(type="text", text="Hello from Anthropic")
+    )
+
+    url = f"/threads/{thread_id}/invoke"
+    payload = {"message": "Hello"}
+
+    response = await client.post(
+        url, headers=headers, json=payload
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "idle"
+    assert response.json()["assistant_response"] == "Hello from Anthropic"
+
+    replay = await client.post(
+        url, headers=headers, json=payload
+    )
+
+    assert replay.status_code == 200
+    assert replay.json() == response.json()
+
+    anthropic.assert_called_once()
+    sdk.messages.create.assert_awaited_once()
+    openai.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_openai_provider_compatibility(
+    client, owned_api_thread, provider_clients, monkeypatch
+):
+    headers, thread_id = owned_api_thread
+    anthropic, sdk, openai = provider_clients
+
+    monkeypatch.setattr(settings, "llm_provider", "openai")
+    monkeypatch.setattr(settings, "openai_api_key", "test-openai-key")
+
+    gateway = AsyncMock()
+    gateway.chat.return_value = LLMResponse(
+        content="Hello from OpenAI",
+        model="mock-model",
+        provider="openai",
+        usage=Usage(
+            prompt_tokens=10,
+            completion_tokens=5,
+            total_tokens=15,
+        ),
+    )
+
+    openai.return_value = gateway
+
+    response = await client.post(
+        f"/threads/{thread_id}/invoke",
+        headers=headers,
+        json={"message": "Hello"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["assistant_response"] == "Hello from OpenAI"
+
+    openai.assert_called_once_with(api_key="test-openai-key")
+    gateway.chat.assert_awaited_once()
+    anthropic.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["anthropic", "openai"])
+async def test_selected_provider_key_required(
+    client, db_session, owned_api_thread,
+    provider_clients, monkeypatch, provider
+):
+    headers, thread_id = owned_api_thread
+    anthropic, sdk, openai = provider_clients
+
+    monkeypatch.setattr(settings, "llm_provider", provider)
+
+    monkeypatch.setattr(
+        settings,
+        "anthropic_api_key",
+        None if provider == "anthropic" else "other-key",
+    )
+
+    monkeypatch.setattr(
+        settings,
+        "openai_api_key",
+        None if provider == "openai" else "other-key",
+    )
+
+    response = await client.post(
+        f"/threads/{thread_id}/invoke",
+        headers=headers,
+        json={"message": "Hello"},
+    )
+
+    assert response.status_code == 503, response.text
+    assert response.json()["code"] == "llm_not_configured"
+
+    anthropic.assert_not_called()
+    openai.assert_not_called()
+
+    thread = await db_session.get(Thread, thread_id)
+
+    assert thread.status == "idle"
+    assert thread.run_id is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", [True, False])
+async def test_native_email_approval_lifecycle(
+    client, db_session, owned_api_thread,
+    provider_clients, monkeypatch, decision
+):
+    headers, thread_id = owned_api_thread
+    anthropic, sdk, openai = provider_clients
+
+    sdk.messages.create.return_value = native_response(
+        SimpleNamespace(
+            type="tool_use",
+            id="toolu_native_email_001",
+            name="send_email",
+            input=EMAIL_ARGS.copy(),
+        )
+    )
+
+    original_get_tool = execution.get_tool
+
+    handler = AsyncMock(
+        wraps=original_get_tool("send_email").handler
+    )
+
+    def get_test_tool(name):
+        tool = original_get_tool(name)
+
+        if name == "send_email":
+            return replace(tool, handler=handler)
+
+        return tool
+
+    monkeypatch.setattr(execution, "get_tool", get_test_tool)
+
+    invoked = await client.post(
+        f"/threads/{thread_id}/invoke",
+        headers=headers,
+        json={"message": "Send a simulated email"},
+    )
+
+    assert invoked.status_code == 200, invoked.text
+
+    result = invoked.json()
+
+    assert result["status"] == "waiting_approval"
+    assert len(result["approval_ids"]) == 1
+
+    handler.assert_not_awaited()
+
+    approval_id = UUID(result["approval_ids"][0])
+
+    approval = await db_session.get(Approval, approval_id)
+    call = await db_session.get(ToolCall, approval.tool_call_id)
+
+    assert approval.status == "pending"
+    assert approval.executed_at is None
+    assert approval.execution_started_at is None
+    assert call.arguments == EMAIL_ARGS
+    assert call.result is None
+
+    tools = sdk.messages.create.call_args.kwargs["tools"]
+
+    assert [tool["name"] for tool in tools] == ["send_email"]
+
+    resume_headers = {
+        **headers,
+        "Idempotency-Key": str(uuid4()),
+    }
+
+    payload = {
+        "run_id": result["run_id"],
+        "approval_ids": result["approval_ids"],
+        "decision": decision,
+    }
+
+    url = f"/threads/{thread_id}/resume"
+
+    resumed = await client.post(
+        url,
+        headers=resume_headers,
+        json=payload,
+    )
+
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["status"] == "idle"
+    assert resumed.json()["approval_decision"] is decision
+
+    replay = await client.post(
+        url,
+        headers=resume_headers,
+        json=payload,
+    )
+
+    assert replay.status_code == 200, replay.text
+    assert replay.json() == resumed.json()
+
+    await db_session.refresh(approval)
+    await db_session.refresh(call)
+
+    thread = await db_session.get(Thread, thread_id)
+    await db_session.refresh(thread)
+
+    assert thread.status == "idle"
+    assert approval.decided_at is not None
+
+    if decision:
+        handler.assert_awaited_once_with(**EMAIL_ARGS)
+        assert approval.status == "approved"
+        assert approval.execution_started_at is not None
+        assert approval.executed_at is not None
+        assert call.result["status"] == "mocked"
+    else:
+        handler.assert_not_awaited()
+        assert approval.status == "rejected"
+        assert approval.execution_started_at is None
+        assert approval.executed_at is None
+        assert call.result is None
+
+    anthropic.assert_called_once()
+    sdk.messages.create.assert_awaited_once()
+    openai.assert_not_called()
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_name, arguments",
+    [
+        ("unknown_tool", EMAIL_ARGS),
+        ("search_knowledge_base", {"query": "private data"}),
+        ("send_email", {"to": "PRIVATE_PROVIDER_DATA"}),
+        ("send_email", {**EMAIL_ARGS, "user_id": "foreign-user"}),
+    ],
+)
+async def test_invalid_provider_proposal_fails_closed(
+    client, db_session, owned_api_thread,
+    provider_clients, monkeypatch, tool_name, arguments
+):
+    from httpx import ASGITransport, AsyncClient
+    from app.main import app
+    from app.db.models import IdempotencyKey
+
+    headers, thread_id = owned_api_thread
+    anthropic, sdk, openai = provider_clients
+
+    sdk.messages.create.return_value = native_response(
+        SimpleNamespace(
+            type="tool_use",
+            id="toolu_invalid_001",
+            name=tool_name,
+            input=arguments.copy(),
+        )
+    )
+
+    handler_lookup = Mock(wraps=execution.get_tool)
+    monkeypatch.setattr(execution, "get_tool", handler_lookup)
+
+    url = f"/threads/{thread_id}/invoke"
+    payload = {"message": "Test invalid proposal"}
+
+    transport = ASGITransport(
+        app=app,
+        raise_app_exceptions=False,
+    )
+
+    async with AsyncClient(
+        transport=transport,
+        base_url="http://test",
+    ) as error_client:
+        response = await error_client.post(
+            url,
+            headers=headers,
+            json=payload,
+        )
+
+        assert response.status_code == 500, response.text
+        assert "PRIVATE_PROVIDER_DATA" not in response.text
+        assert "Unexpected tool proposal" not in response.text
+        assert "Invalid tool arguments" not in response.text
+
+        thread = await db_session.get(Thread, thread_id)
+
+        assert thread.status == "running"
+        assert thread.run_id is not None
+
+        for model in (Approval, ToolCall):
+            records = await db_session.scalars(
+                select(model).where(
+                    model.thread_id == thread_id
+                )
+            )
+
+            assert records.all() == []
+
+        reservation = await db_session.scalar(
+            select(IdempotencyKey).where(
+                IdempotencyKey.thread_id == thread_id,
+                IdempotencyKey.operation == "invoke",
+            )
+        )
+
+        assert reservation is not None
+        assert reservation.status == "pending"
+
+        for key in (
+            headers["Idempotency-Key"],
+            str(uuid4()),
+        ):
+            retry = await error_client.post(
+                url,
+                headers={
+                    **headers,
+                    "Idempotency-Key": key,
+                },
+                json=payload,
+            )
+
+            assert retry.status_code == 409, retry.text
+
+    handler_lookup.assert_not_called()
+    sdk.messages.create.assert_awaited_once()
+    anthropic.assert_called_once()
+    openai.assert_not_called()
