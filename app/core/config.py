@@ -4,6 +4,7 @@ class Settings(BaseSettings):
     environment: str = "local"
     database_url: str = "postgresql+psycopg://foreman:foreman@db:5432/foreman"
     log_level: str = "DEBUG"
+    checkpoint_auto_setup: bool = True
     SECRET_KEY: str  # No default — must be set in .env; app will fail to start if missing
 
     openai_api_key: str | None = None

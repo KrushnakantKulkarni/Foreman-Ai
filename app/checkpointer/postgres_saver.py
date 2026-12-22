@@ -25,9 +25,10 @@ class CheckpointerWrapper:
         self.saver = AsyncPostgresSaver(self.pool)
 
     async def setup(self) -> None:
-        """Open the pool and create checkpoint tables."""
+        """Open the pool and optionally initialize checkpoint tables."""
         await self.pool.open()
-        await self.saver.setup()
+        if settings.checkpoint_auto_setup:
+            await self.saver.setup()
 
     async def close(self) -> None:
         """Close the connection pool."""
