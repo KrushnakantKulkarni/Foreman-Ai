@@ -92,7 +92,6 @@ class AnthropicAdapter:
             "model": request.model,
             "messages": chat_messages,
             "max_tokens": request.max_tokens,
-            "temperature": request.temperature,
         }
         
         if "send_email" in self._allowed_tools:

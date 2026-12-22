@@ -259,3 +259,51 @@ async def test_invalid_tool_call_id(mock_client, call_id):
 
     with pytest.raises(LLMError, match="Invalid tool call ID"):
         await adapter.chat(make_request())
+
+
+@pytest.mark.asyncio
+async def test_anthropic_sdk_signature_compatibility():
+    """Enforce the installed SDK's actual messages.create contract."""
+    from types import SimpleNamespace
+    from unittest.mock import create_autospec, patch
+
+    from anthropic.resources.messages import AsyncMessages
+    from app.llm.anthropic_adapter import AnthropicAdapter
+    from app.llm.models import LLMRequest, Message
+
+    with patch("app.llm.anthropic_adapter.AsyncAnthropic") as mock_client:
+        create = create_autospec(
+            AsyncMessages.create,
+            instance=True,
+        )
+
+        create.return_value = SimpleNamespace(
+            content=[
+                SimpleNamespace(type="text", text="FOREMAN_OK")
+            ],
+            model="claude-haiku-5-5",
+            usage=SimpleNamespace(
+                input_tokens=10,
+                output_tokens=5,
+            ),
+        )
+
+        async def create_message(**kwargs):
+            return create(None, **kwargs)
+
+        mock_client.return_value.messages.create = create_message
+
+        adapter = AnthropicAdapter(api_key="test-key")
+
+        result = await adapter.chat(
+            LLMRequest(
+                model="claude-haiku-5-5",
+                messages=[
+                    Message(role="user", content="Reply briefly.")
+                ],
+            )
+        )
+
+        assert result.content == "FOREMAN_OK"
+        assert result.provider == "anthropic"
+        create.assert_called_once()
