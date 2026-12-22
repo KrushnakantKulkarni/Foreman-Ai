@@ -18,6 +18,7 @@ from app.llm.gateway import LLMGateway
 from app.llm.models import (
     LLMRequest,
     LLMResponse,
+    ToolCall,
     Usage,
     LLMError,
     RateLimitError,
@@ -38,7 +39,13 @@ class AnthropicAdapter:
     without knowing it's specifically Anthropic.
     """
 
-    def __init__(self, api_key: str, base_url: str | None = None) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str | None = None,
+        *,
+        allowed_tools: frozenset[str] = frozenset(),
+    ) -> None:
         """
         Initialize the Anthropic adapter.
         
@@ -51,6 +58,7 @@ class AnthropicAdapter:
             kwargs["base_url"] = base_url
         
         self._client = AsyncAnthropic(**kwargs)
+        self._allowed_tools = allowed_tools
 
     async def chat(self, request: LLMRequest) -> LLMResponse:
         """
@@ -87,6 +95,27 @@ class AnthropicAdapter:
             "temperature": request.temperature,
         }
         
+        if "send_email" in self._allowed_tools:
+            params["tools"] = [
+                {
+                    "name": "send_email",
+                    "description": (
+                        "Propose an email for human approval. "
+                        "Delivery is simulated and requires approval."
+                    ),
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "to": {"type": "string"},
+                            "subject": {"type": "string"},
+                            "body": {"type": "string"},
+                        },
+                        "required": ["to", "subject", "body"],
+                        "additionalProperties": False,
+                    },
+                }
+            ]
+
         # Add system message if present
         if system_message is not None:
             params["system"] = system_message
@@ -104,12 +133,53 @@ class AnthropicAdapter:
         
         # Extract the response content
         # Anthropic returns content as a list of blocks; we take the first text block
-        content = ""
-        if response.content:
-            for block in response.content:
-                if hasattr(block, "text"):
-                    content = block.text
-                    break
+        text_blocks = []
+        tool_calls = []
+        seen_ids = set()
+
+        for block in response.content or []:
+            if getattr(block, "type", None) == "tool_use":
+                if (
+                    block.name != "send_email"
+                    or block.name not in self._allowed_tools
+                ):
+                    raise LLMError("Unexpected tool proposal")
+
+                call_id = getattr(block, "id", None)
+
+                if (
+                    not isinstance(call_id, str)
+                    or not call_id.strip()
+                    or call_id in seen_ids
+                ):
+                    raise LLMError("Invalid tool call ID")
+
+                seen_ids.add(call_id)
+
+                arguments = block.input
+
+                if (
+                    not isinstance(arguments, dict)
+                    or set(arguments) != {"to", "subject", "body"}
+                    or not all(
+                        isinstance(value, str) and value.strip()
+                        for value in arguments.values()
+                    )
+                ):
+                    raise LLMError("Invalid tool arguments")
+
+                tool_calls.append(
+                    ToolCall(
+                        id=block.id,
+                        name=block.name,
+                        arguments=arguments,
+                    )
+                )
+
+            elif isinstance(getattr(block, "text", None), str):
+                text_blocks.append(block.text)
+
+        content = "\n".join(text_blocks)
         
         # Extract usage statistics
         usage_data = response.usage
@@ -127,4 +197,5 @@ class AnthropicAdapter:
         model=response.model,
         usage=usage,
         provider="anthropic",
+        tool_calls=tool_calls,
         )

@@ -24,6 +24,7 @@ from app.core.observability import observe, execution_metadata
 from app.db.repository import AgentRepository, ApprovalRepository, ThreadRepository
 from app.db.session import get_session
 from app.llm.openai_adapter import OpenAIAdapter
+from app.llm.anthropic_adapter import AnthropicAdapter
 from app.tools.rag_tool import RAGTool
 from app.tools.audit import execute_audited
 from app.tools.registry import ToolExecutor
@@ -400,7 +401,13 @@ async def invoke(
 
     await require_invokes_enabled(session)
 
-    if not settings.openai_api_key or not settings.llm_model:
+    api_key = (
+        settings.anthropic_api_key
+        if settings.llm_provider == "anthropic"
+        else settings.openai_api_key
+    )
+
+    if not api_key or not settings.llm_model:
         raise HTTPException(
             status_code=503,
             detail={"code": "llm_not_configured"},
@@ -480,10 +487,6 @@ async def invoke(
                 if replay is not None:
                     return replay
 
-            gateway = OpenAIAdapter(
-                api_key=settings.openai_api_key,
-            )
-
             run_id = uuid4()
 
             async def search_handler(query: str):
@@ -508,13 +511,25 @@ async def invoke(
                 )
 
             def graph_factory(allowed_tools):
+                if settings.llm_provider == "anthropic":
+                    gateway = AnthropicAdapter(
+                        api_key=api_key,
+                        allowed_tools=frozenset(allowed_tools),
+                    )
+                else:
+                    gateway = OpenAIAdapter(api_key=api_key)
+
                 return compile_agent_graph(
                     checkpointer.saver,
                     gateway=gateway,
                     model=settings.llm_model,
                     executor=ToolExecutor(
                         allowed_tools,
-                        knowledge_search=knowledge_search,
+                        knowledge_search=(
+                            knowledge_search
+                            if settings.openai_api_key
+                            else None
+                        ),
                     ),
                 )
 

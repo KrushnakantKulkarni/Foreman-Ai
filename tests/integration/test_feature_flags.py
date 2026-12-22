@@ -148,17 +148,21 @@ async def test_invoke_kill_switch(
     factory = Mock(return_value=checkpointer)
     gateway = Mock()
 
-    execution = AsyncMock(
-        return_value={
+    async def simulate_execution(*args, **kwargs):
+        kwargs["graph_factory"](frozenset(agent.allowed_tools))
+
+        return {
             "thread_id": str(thread_id),
             "status": "idle",
         }
-    )
+
+    execution = AsyncMock(side_effect=simulate_execution)
 
     monkeypatch.setattr(threads, "get_checkpointer", factory)
     monkeypatch.setattr(threads, "OpenAIAdapter", gateway)
     monkeypatch.setattr(threads, "invoke_thread", execution)
 
+    monkeypatch.setattr(settings, "llm_provider", "openai")
     monkeypatch.setattr(settings, "openai_api_key", "test-only")
     monkeypatch.setattr(settings, "llm_model", "test-model")
 

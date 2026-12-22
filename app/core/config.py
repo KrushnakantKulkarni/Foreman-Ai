@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
@@ -7,7 +9,9 @@ class Settings(BaseSettings):
     checkpoint_auto_setup: bool = True
     SECRET_KEY: str  # No default — must be set in .env; app will fail to start if missing
 
+    llm_provider: Literal["openai", "anthropic"] = "openai"
     openai_api_key: str | None = None
+    anthropic_api_key: str | None = None
     llm_model: str | None = None
 
     langfuse_enabled: bool = False
