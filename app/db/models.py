@@ -89,7 +89,7 @@ class UsageLog(Base):
     model: Mapped[str] = mapped_column(String(100), nullable=False)
     input_tokens: Mapped[int] = mapped_column(nullable=False, server_default="0")
     output_tokens: Mapped[int] = mapped_column(nullable=False, server_default="0")
-    cost_usd: Mapped[float] = mapped_column(Numeric(10, 4), nullable=False, server_default="0.0")
+    cost_usd: Mapped[float] = mapped_column(Numeric(12, 6), nullable=False, server_default="0.0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 class Document(Base):
