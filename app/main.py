@@ -1,3 +1,4 @@
+import asyncio
 import uuid
 from contextlib import asynccontextmanager
 from fastapi.exceptions import RequestValidationError
@@ -12,6 +13,10 @@ from app.core.observability import (
 )
 from app.api.routes import auth
 from app.core.config import settings
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+from app.db.session import engine
+from app.core.redis_client import RedisUnavailable, redis_command
 from app.core.errors import problem_response
 from app.core.cors import configure_cors
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -125,8 +130,26 @@ async def health_check():
 
 
 # 5. Readiness Check
+async def check_database():
+    async with engine.connect() as connection:
+        await connection.execute(text("SELECT 1"))
+
+
 @app.get("/ready", tags=["Monitoring"])
 async def readiness_check():
+    try:
+        async with asyncio.timeout(5):
+            await check_database()
+
+            if await redis_command("PING") != "PONG":
+                raise RedisUnavailable("Invalid Redis response")
+
+    except (SQLAlchemyError, RedisUnavailable, TimeoutError, OSError):
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "dependencies_unavailable"},
+        ) from None
+
     return {"status": "ready"}
 
 # Outer CORS wrapper includes unhandled error responses.
