@@ -16,6 +16,7 @@ PRICING_TABLE: dict[tuple[str, str], tuple[float, float]] = {
     ("anthropic", "claude-3-opus"): (0.015, 0.075),
     ("anthropic", "claude-3-sonnet"): (0.003, 0.015),
     ("anthropic", "claude-3-haiku"): (0.00025, 0.00125),
+    ("anthropic", "claude-haiku-5-5"): (0.0001, 0.0005),
 }
 
 # Fallback rate for unknown models (conservative estimate)
@@ -51,6 +52,14 @@ def calculate_cost(
         (FALLBACK_INPUT_COST_PER_1K, FALLBACK_OUTPUT_COST_PER_1K),
     )
     
+    # Haiku 5.5 applies higher rates to prompts over 100K tokens.
+    if (
+        provider_lower == "anthropic"
+        and model_lower == "claude-haiku-5-5"
+        and input_tokens > 100_000
+    ):
+        input_rate, output_rate = 0.0005, 0.0025
+
     # Calculate cost: (tokens / 1000) * rate_per_1k
     input_cost = (input_tokens / 1000.0) * input_rate
     output_cost = (output_tokens / 1000.0) * output_rate

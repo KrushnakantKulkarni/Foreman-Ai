@@ -10,7 +10,7 @@ from app.agents import execution
 from app.api.routes import threads
 from app.auth.tokens import create_access_token
 from app.core.config import settings
-from app.db.models import Approval, Thread, ToolCall, User
+from app.db.models import Approval, Thread, ToolCall, User, UsageLog
 from app.llm import anthropic_adapter
 from app.llm.models import LLMResponse, Usage
 
@@ -93,9 +93,40 @@ def native_response(*blocks):
     )
 
 
+
+
+async def assert_metered_usage(
+    db_session, thread_id, provider, expected_count=1
+):
+    thread = await db_session.get(Thread, thread_id)
+    assert thread is not None
+
+    records = (
+        await db_session.scalars(
+            select(UsageLog).where(
+                UsageLog.agent_id == thread.agent_id
+            )
+        )
+    ).all()
+
+    assert len(records) == expected_count, (
+        f"Expected {expected_count} usage records, "
+        f"found {len(records)}"
+    )
+
+    for record in records:
+        assert record.user_id == thread.user_id
+        assert record.agent_id == thread.agent_id
+        assert record.provider == provider
+        assert record.model == "mock-model"
+        assert record.input_tokens == 10
+        assert record.output_tokens == 5
+        assert float(record.cost_usd) == pytest.approx(0.0002)
+
+
 @pytest.mark.asyncio
 async def test_anthropic_text_invoke(
-    client, owned_api_thread, provider_clients
+    client, db_session, owned_api_thread, provider_clients
 ):
     headers, thread_id = owned_api_thread
     anthropic, sdk, openai = provider_clients
@@ -115,6 +146,8 @@ async def test_anthropic_text_invoke(
     assert response.json()["status"] == "idle"
     assert response.json()["assistant_response"] == "Hello from Anthropic"
 
+    await assert_metered_usage(db_session, thread_id, "anthropic")
+
     replay = await client.post(
         url, headers=headers, json=payload
     )
@@ -126,10 +159,14 @@ async def test_anthropic_text_invoke(
     sdk.messages.create.assert_awaited_once()
     openai.assert_not_called()
 
+    await assert_metered_usage(
+        db_session, thread_id, "anthropic"
+    )
+
 
 @pytest.mark.asyncio
 async def test_openai_provider_compatibility(
-    client, owned_api_thread, provider_clients, monkeypatch
+    client, db_session, owned_api_thread, provider_clients, monkeypatch
 ):
     headers, thread_id = owned_api_thread
     anthropic, sdk, openai = provider_clients
@@ -163,6 +200,10 @@ async def test_openai_provider_compatibility(
     openai.assert_called_once_with(api_key="test-openai-key")
     gateway.chat.assert_awaited_once()
     anthropic.assert_not_called()
+
+    await assert_metered_usage(
+        db_session, thread_id, "openai"
+    )
 
 
 @pytest.mark.asyncio
@@ -204,6 +245,10 @@ async def test_selected_provider_key_required(
 
     assert thread.status == "idle"
     assert thread.run_id is None
+
+    await assert_metered_usage(
+        db_session, thread_id, provider, expected_count=0
+    )
 
 
 @pytest.mark.asyncio
@@ -253,6 +298,8 @@ async def test_native_email_approval_lifecycle(
     assert result["status"] == "waiting_approval"
     assert len(result["approval_ids"]) == 1
 
+    await assert_metered_usage(db_session, thread_id, "anthropic")
+
     handler.assert_not_awaited()
 
     approval_id = UUID(result["approval_ids"][0])
@@ -293,6 +340,8 @@ async def test_native_email_approval_lifecycle(
     assert resumed.json()["status"] == "idle"
     assert resumed.json()["approval_decision"] is decision
 
+    await assert_metered_usage(db_session, thread_id, "anthropic")
+
     replay = await client.post(
         url,
         headers=resume_headers,
@@ -327,6 +376,12 @@ async def test_native_email_approval_lifecycle(
     anthropic.assert_called_once()
     sdk.messages.create.assert_awaited_once()
     openai.assert_not_called()
+
+    await assert_metered_usage(
+        db_session, thread_id, "anthropic"
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "tool_name, arguments",
@@ -653,3 +708,75 @@ async def test_resume_reservation_survives_handler_failure(
     handler.assert_awaited_once_with(**EMAIL_ARGS)
     sdk.messages.create.assert_awaited_once()
     openai.assert_not_called()
+
+
+
+@pytest.mark.asyncio
+async def test_metering_accumulates_across_turns(
+    client, db_session, owned_api_thread, provider_clients
+):
+    headers, thread_id = owned_api_thread
+    anthropic, sdk, openai = provider_clients
+
+    sdk.messages.create.return_value = native_response(
+        SimpleNamespace(type="text", text="Acknowledged")
+    )
+
+    url = f"/threads/{thread_id}/invoke"
+
+    for count in (1, 2):
+        response = await client.post(
+            url,
+            headers={
+                **headers,
+                "Idempotency-Key": str(uuid4()),
+            },
+            json={"message": f"Conversation turn {count}"},
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "idle"
+
+        await assert_metered_usage(
+            db_session, thread_id, "anthropic",
+            expected_count=count,
+        )
+
+    assert sdk.messages.create.await_count == 2
+    openai.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_provider_failure_creates_no_usage(
+    db_session
+):
+    from app.llm.metering import metered_chat
+    from app.llm.models import LLMRequest, Message, LLMError
+
+    gateway = AsyncMock()
+    gateway.chat.side_effect = LLMError("Simulated provider failure")
+
+    user_id = uuid4()
+
+    request = LLMRequest(
+        messages=[Message(role="user", content="Hello")],
+        model="mock-model",
+    )
+
+    with pytest.raises(LLMError):
+        await metered_chat(
+            gateway=gateway,
+            request=request,
+            session=db_session,
+            user_id=user_id,
+            provider="anthropic",
+        )
+
+    records = (
+        await db_session.scalars(
+            select(UsageLog).where(UsageLog.user_id == user_id)
+        )
+    ).all()
+
+    assert records == []
+    gateway.chat.assert_awaited_once()

@@ -454,3 +454,42 @@ async def test_10_fallback_provider_attribution(
     assert log.model == "claude-3-sonnet"
     assert float(log.cost_usd) == pytest.approx(0.018)
 
+
+
+
+@pytest.mark.asyncio
+async def test_11_preserves_six_decimal_cost(
+    db_session: AsyncSession,
+    test_user: uuid.UUID,
+):
+    from decimal import Decimal
+
+    gateway = MockAdapter(
+        response=make_response(
+            model="claude-haiku-5-5",
+            prompt_tokens=10,
+            completion_tokens=5,
+        )
+    )
+
+    await metered_chat(
+        gateway=gateway,
+        request=make_request(),
+        session=db_session,
+        user_id=test_user,
+        provider="anthropic",
+    )
+
+    await db_session.commit()
+
+    result = await db_session.execute(
+        select(UsageLog).where(
+            UsageLog.user_id == test_user
+        )
+    )
+
+    log = result.scalars().one()
+
+    assert log.cost_usd == Decimal("0.000004")
+    assert log.input_tokens == 10
+    assert log.output_tokens == 5
