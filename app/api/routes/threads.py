@@ -23,6 +23,7 @@ from app.core.rate_limiter import enforce_rate_limit, invoke_concurrency
 from app.core.observability import observe, execution_metadata
 from app.db.repository import AgentRepository, ApprovalRepository, ThreadRepository
 from app.db.session import get_session
+from app.llm.metering import metered_chat
 from app.llm.openai_adapter import OpenAIAdapter
 from app.llm.anthropic_adapter import AnthropicAdapter
 from app.tools.rag_tool import RAGTool
@@ -488,6 +489,7 @@ async def invoke(
                     return replay
 
             run_id = uuid4()
+            metering_agent_id = locked_thread.agent_id
 
             async def search_handler(query: str):
                 rag = RAGTool(api_key=settings.openai_api_key)
@@ -519,9 +521,20 @@ async def invoke(
                 else:
                     gateway = OpenAIAdapter(api_key=api_key)
 
+                class MeteredGateway:
+                    async def chat(self, request):
+                        return await metered_chat(
+                            gateway=gateway,
+                            request=request,
+                            session=session,
+                            user_id=current_user,
+                            agent_id=metering_agent_id,
+                            provider=settings.llm_provider,
+                        )
+
                 return compile_agent_graph(
                     checkpointer.saver,
-                    gateway=gateway,
+                    gateway=MeteredGateway(),
                     model=settings.llm_model,
                     executor=ToolExecutor(
                         allowed_tools,
