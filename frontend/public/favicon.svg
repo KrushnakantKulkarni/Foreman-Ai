@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title">
   <title id="title">Foreman</title>
-  <rect width="64" height="64" rx="12" fill="#09090b"/>
-  <path d="M18 14h30v8H27v10h18v8H27v10h-9V14Z" fill="#22d3ee"/>
+  <rect width="64" height="64" rx="12" fill="#08090B"/>
+  <path d="M18 14h30v8H27v10h18v8H27v10h-9V14Z" fill="#B9D5A7"/>
 </svg>
