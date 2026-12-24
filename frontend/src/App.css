@@ -4,9 +4,9 @@
 }
 
 .landing-page {
-  width: min(100% - (2 * var(--space-5)), 72rem);
+  width: min(100% - (2 * var(--layout-gutter)), var(--content-width));
   margin: 0 auto;
-  padding: var(--space-8) 0 var(--space-8);
+  padding: var(--space-8) 0 var(--space-section);
 }
 
 .landing-intro {
@@ -80,7 +80,7 @@
 
 @media (max-width: 760px) {
   .landing-page {
-    width: min(100% - (2 * var(--space-4)), 72rem);
+    width: min(100% - (2 * var(--layout-gutter-mobile)), var(--content-width));
     padding-top: var(--space-5);
   }
 
@@ -95,5 +95,6 @@
 
   .placeholder-page {
     width: min(100% - (2 * var(--space-4)), 42rem);
+    padding-bottom: var(--space-section-mobile);
   }
 }
