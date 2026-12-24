@@ -1,0 +1,178 @@
+.execution-trace {
+  margin-top: var(--space-6);
+  overflow: hidden;
+  border: var(--border-width) solid rgba(255, 255, 255, 0.16);
+  border-radius: var(--radius-md);
+  background: rgba(9, 9, 11, 0.92);
+  box-shadow: 0 1.5rem 4rem rgba(0, 0, 0, 0.28);
+}
+
+.execution-trace__header {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-4);
+  padding: var(--space-4) var(--space-5);
+  border-bottom: var(--border-width) solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.045);
+}
+
+.execution-trace__window-dots {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.execution-trace__window-dots span {
+  width: 0.625rem;
+  height: 0.625rem;
+  border-radius: 50%;
+  background: var(--color-text-muted);
+  opacity: 0.7;
+}
+
+.execution-trace__window-dots span:first-child {
+  background: #f87171;
+}
+
+.execution-trace__window-dots span:nth-child(2) {
+  background: #facc15;
+}
+
+.execution-trace__window-dots span:last-child {
+  background: #4ade80;
+}
+
+.execution-trace__eyebrow,
+.execution-trace__event {
+  margin: 0;
+  color: var(--color-accent);
+  font-family: var(--font-mono);
+  font-size: var(--text-size-small);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  overflow-wrap: anywhere;
+}
+
+.execution-trace h3 {
+  margin: var(--space-1) 0 0;
+  color: var(--color-text);
+  font-size: 1.125rem;
+}
+
+.execution-trace__read-only {
+  padding: var(--space-1) var(--space-2);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-sm);
+  color: var(--color-text-muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-size-small);
+  overflow-wrap: anywhere;
+}
+
+.execution-trace__notice {
+  margin: var(--space-5) var(--space-5) 0;
+  padding: var(--space-3) var(--space-4);
+  border-left: var(--border-width-strong) solid var(--color-accent);
+  background: rgba(34, 211, 238, 0.08);
+  color: var(--color-text-muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-size-small);
+  line-height: 1.5;
+}
+
+.execution-trace__entries {
+  display: grid;
+  gap: 0;
+  margin: var(--space-4) 0 0;
+  padding: 0 var(--space-5) var(--space-5);
+  list-style: none;
+}
+
+.execution-trace__entry {
+  position: relative;
+  display: grid;
+  grid-template-columns: 3rem minmax(0, 1fr);
+  gap: var(--space-4);
+  padding: var(--space-4) 0;
+  border-bottom: var(--border-width) dashed rgba(255, 255, 255, 0.12);
+  color: var(--color-text-muted);
+  font-family: var(--font-mono);
+}
+
+.execution-trace__entry > div {
+  min-width: 0;
+}
+
+.execution-trace__entry:last-child {
+  border-bottom: none;
+}
+
+.execution-trace__step {
+  color: var(--color-text-muted);
+  font-size: 1.125rem;
+  font-weight: 700;
+}
+
+.execution-trace__entry p:last-child {
+  margin-top: var(--space-2);
+  overflow-wrap: anywhere;
+}
+
+.execution-trace__event {
+  font-weight: 700;
+}
+
+.execution-trace__entry--boundary {
+  margin-inline: calc(var(--space-3) * -1);
+  padding-inline: var(--space-3);
+  border: var(--border-width) solid var(--color-accent-border);
+  border-radius: var(--radius-sm);
+  background: rgba(34, 211, 238, 0.08);
+}
+
+.execution-trace__entry--boundary .execution-trace__event {
+  color: var(--color-text);
+}
+
+.execution-trace__entry--authorized,
+.execution-trace__entry--execution {
+  background: rgba(34, 211, 238, 0.035);
+}
+
+.execution-trace code {
+  color: var(--color-accent);
+}
+
+@media (max-width: 760px) {
+  .execution-trace__header {
+    grid-template-columns: auto minmax(0, 1fr);
+    padding: var(--space-4);
+  }
+
+  .execution-trace__read-only {
+    grid-column: 2;
+    justify-self: start;
+    white-space: normal;
+  }
+
+  .execution-trace__notice {
+    margin-inline: var(--space-4);
+  }
+
+  .execution-trace__entries {
+    padding-inline: var(--space-4);
+  }
+
+  .execution-trace__entry {
+    grid-template-columns: 2.5rem minmax(0, 1fr);
+    gap: var(--space-3);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .execution-trace * {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
