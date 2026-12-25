@@ -324,3 +324,45 @@ async def test_06_hybrid_search_tenant_isolation(
 
         assert results
         assert {r.filename for r in results} == {expected_filename}
+
+
+async def test_hybrid_requires_embeddings_and_excludes_deleted_upload(client, db_session, user_a, user_b):
+    from uuid import UUID
+
+    from sqlalchemy import update
+
+    from app.auth.tokens import create_access_token
+    from app.db.models import User
+    from app.tools.retrieval_config import RetrievalConfig
+    from app.tools.retrieval_tuner import hybrid_search
+
+    await db_session.execute(update(User).where(User.id.in_([user_a, user_b])).values(is_owner=True))
+    await db_session.commit()
+
+    async def upload(user, filename):
+        response = await client.post(
+            "/documents",
+            headers={"Authorization": f"Bearer {create_access_token(user)}"},
+            files={"file": (filename, b"alpha secret phrase")},
+        )
+        assert response.status_code == 201
+        return UUID(response.json()["id"])
+
+    await upload(user_a, "unembedded.txt")
+    own = await upload(user_a, "embedded.txt")
+    foreign = await upload(user_b, "foreign.txt")
+    for upload_id, user_id in ((own, user_a), (foreign, user_b)):
+        await db_session.execute(update(Document).where(
+            Document.upload_id == upload_id, Document.user_id == user_id,
+        ).values(embedding=await mock_embedder("alpha secret phrase")))
+    await db_session.commit()
+
+    async def search():
+        return await hybrid_search("alpha secret phrase", user_a, db_session,
+                                   RetrievalConfig(top_k=10, threshold=0.0), mock_embedder)
+
+    assert [chunk.filename for chunk in await search()] == ["embedded.txt"]
+    await db_session.rollback()
+    deleted = await client.delete(f"/documents/{own}", headers={"Authorization": f"Bearer {create_access_token(user_a)}"})
+    assert deleted.status_code == 204
+    assert await search() == []

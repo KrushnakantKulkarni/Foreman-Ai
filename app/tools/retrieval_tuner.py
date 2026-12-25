@@ -79,6 +79,7 @@ async def hybrid_search(
                ts_rank(to_tsvector('english', content), plainto_tsquery('english', :query)) AS rank_score
         FROM documents
         WHERE user_id = :current_user_id
+          AND embedding IS NOT NULL
           AND to_tsvector('english', content) @@ plainto_tsquery('english', :query)
         ORDER BY rank_score DESC
         LIMIT :limit

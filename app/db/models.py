@@ -1,7 +1,21 @@
 # app/db/models.py
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import String, Text, DateTime, ForeignKey, Numeric, func, Column, Boolean, Index
+from sqlalchemy import (
+    String,
+    Text,
+    Integer,
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    UniqueConstraint,
+    CheckConstraint,
+    Numeric,
+    func,
+    Column,
+    Boolean,
+    Index,
+)
 from sqlalchemy.dialects.postgresql import UUID, JSONB, ARRAY, INET
 from pgvector.sqlalchemy import Vector
 from sqlalchemy.sql.expression import text
@@ -94,15 +108,45 @@ class UsageLog(Base):
     cost_usd: Mapped[float] = mapped_column(Numeric(12, 6), nullable=False, server_default="0.0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
+class DocumentUpload(Base):
+    __tablename__ = "document_uploads"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    content_type: Mapped[str] = mapped_column(String(100), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, server_default=text("'parsed'"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("id", "user_id", name="uq_document_uploads_id_user"),
+        Index("ix_document_uploads_user_created_id", "user_id", "created_at", "id"),
+        CheckConstraint("size_bytes >= 0", name="ck_document_uploads_size_bytes_non_negative"),
+    )
+
 class Document(Base):
     __tablename__ = "documents"
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), index=True,nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    upload_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     filename: Mapped[str] = mapped_column(String(255), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     chunk_index: Mapped[int] = mapped_column(nullable=False, server_default="0")
+    page_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
     embedding: Mapped[list | None] = mapped_column(Vector(1536), nullable=True)  # OpenAI text-embedding-3-small dimension
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["upload_id", "user_id"],
+            ["document_uploads.id", "document_uploads.user_id"],
+            ondelete="CASCADE",
+            name="fk_documents_upload_user",
+        ),
+        UniqueConstraint("upload_id", "chunk_index", name="uq_documents_upload_chunk_index"),
+        CheckConstraint("page_number IS NULL OR page_number >= 1", name="ck_documents_page_number_positive"),
+    )
 
 
 # app/db/models.py — ADD THIS MODEL AT THE END

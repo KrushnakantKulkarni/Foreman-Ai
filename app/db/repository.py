@@ -1,7 +1,7 @@
 from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update, func
-from app.db.models import Agent, Approval, Thread, ToolCall, User
+from sqlalchemy import select, update, delete, func
+from app.db.models import Agent, Approval, Document, DocumentUpload, Thread, ToolCall, User
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -736,3 +736,127 @@ class ApprovalRepository:
         approval.executed_at = datetime.now(timezone.utc)
 
         await session.flush()
+
+
+class DocumentRepository:
+    """Ownership-scoped document upload and chunk persistence."""
+
+    async def lock_user(self, session: AsyncSession, *, user_id: uuid.UUID) -> None:
+        await session.execute(select(User.id).where(User.id == user_id).with_for_update())
+
+    async def create_upload_with_chunks(
+        self,
+        session: AsyncSession,
+        *,
+        user_id: uuid.UUID,
+        filename: str,
+        content_type: str,
+        size_bytes: int,
+        chunks: list[dict],
+        status: str = "parsed",
+    ) -> DocumentUpload:
+        upload = DocumentUpload(
+            id=uuid.uuid4(),
+            user_id=user_id,
+            filename=filename,
+            content_type=content_type,
+            size_bytes=size_bytes,
+            status=status,
+        )
+        session.add(upload)
+        await session.flush()
+
+        for chunk in chunks:
+            session.add(
+                Document(
+                    id=uuid.uuid4(),
+                    user_id=user_id,
+                    upload_id=upload.id,
+                    filename=filename,
+                    content=chunk["content"],
+                    chunk_index=chunk["chunk_index"],
+                    page_number=chunk.get("page_number"),
+                    embedding=None,
+                )
+            )
+        await session.flush()
+        return upload
+
+    async def get_upload_by_id(
+        self,
+        session: AsyncSession,
+        *,
+        id: uuid.UUID,
+        user_id: uuid.UUID,
+    ) -> DocumentUpload | None:
+        return await session.scalar(
+            select(DocumentUpload).where(
+                DocumentUpload.id == id,
+                DocumentUpload.user_id == user_id,
+            )
+        )
+
+    def _uploads_with_chunk_count(self, user_id: uuid.UUID):
+        return (
+            select(DocumentUpload, func.count(Document.id))
+            .outerjoin(
+                Document,
+                (Document.upload_id == DocumentUpload.id) & (Document.user_id == user_id),
+            )
+            .where(DocumentUpload.user_id == user_id)
+            .group_by(DocumentUpload.id)
+        )
+
+    async def get_upload_with_chunk_count(
+        self, session: AsyncSession, *, id: uuid.UUID, user_id: uuid.UUID,
+    ) -> tuple[DocumentUpload, int] | None:
+        result = await session.execute(
+            self._uploads_with_chunk_count(user_id).where(DocumentUpload.id == id)
+        )
+        row = result.one_or_none()
+        return (row[0], row[1]) if row is not None else None
+
+    async def list_uploads(
+        self,
+        session: AsyncSession,
+        *,
+        user_id: uuid.UUID,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> list[tuple[DocumentUpload, int]]:
+        result = await session.execute(
+            self._uploads_with_chunk_count(user_id)
+            .order_by(DocumentUpload.created_at, DocumentUpload.id)
+            .limit(limit)
+            .offset(offset)
+        )
+        return [(upload, count) for upload, count in result.all()]
+
+    async def count_uploads(
+        self,
+        session: AsyncSession,
+        *,
+        user_id: uuid.UUID,
+    ) -> int:
+        return await session.scalar(
+            select(func.count(DocumentUpload.id)).where(
+                DocumentUpload.user_id == user_id
+            )
+        )
+
+    async def delete_upload(
+        self,
+        session: AsyncSession,
+        *,
+        id: uuid.UUID,
+        user_id: uuid.UUID,
+    ) -> bool:
+        result = await session.execute(
+            delete(DocumentUpload)
+            .where(
+                DocumentUpload.id == id,
+                DocumentUpload.user_id == user_id,
+            )
+            .returning(DocumentUpload.id)
+        )
+        return result.scalar_one_or_none() is not None

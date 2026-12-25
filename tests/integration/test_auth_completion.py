@@ -1,3 +1,6 @@
+import asyncio
+from contextvars import ContextVar
+from copy import copy
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -9,6 +12,13 @@ from app.main import app
 from app.db.models import User
 from app.api.middleware import CSRF_COOKIE_NAME, CSRF_HEADER_NAME
 from app.api.routes.auth import REFRESH_COOKIE_NAME
+from app.api.routes import auth
+
+
+def copy_auth_cookies(source, destination):
+    for cookie in source.cookies.jar:
+        if cookie.name in {REFRESH_COOKIE_NAME, CSRF_COOKIE_NAME}:
+            destination.cookies.jar.set_cookie(copy(cookie))
 
 
 async def register_and_login(client):
@@ -175,8 +185,26 @@ async def test_logout_and_cookie_security(db_session):
 
 
 @pytest.mark.asyncio
-async def test_concurrent_refresh_cannot_create_two_valid_tokens():
-    import asyncio
+@pytest.mark.parametrize("winner_index", [0, 1])
+async def test_concurrent_refresh_cannot_create_two_valid_tokens(monkeypatch, winner_index):
+    contender = ContextVar("refresh_contender", default=None)
+    winner_locked, loser_arrived = asyncio.Event(), asyncio.Event()
+    consume = auth.consume_session
+
+    async def ordered_consume(*args, **kwargs):
+        index = contender.get()
+        if index is None:
+            return await consume(*args, **kwargs)
+        if index == winner_index:
+            result = await consume(*args, **kwargs)
+            winner_locked.set()
+            await loser_arrived.wait()
+            return result
+        loser_arrived.set()
+        await winner_locked.wait()
+        return await consume(*args, **kwargs)
+
+    monkeypatch.setattr(auth, "consume_session", ordered_consume)
 
     async with AsyncClient(
         transport=ASGITransport(app=app),
@@ -188,34 +216,26 @@ async def test_concurrent_refresh_cannot_create_two_valid_tokens():
 
         await register_and_login(first)
 
-        refresh = first.cookies.get(REFRESH_COOKIE_NAME)
         csrf = first.cookies.get(CSRF_COOKIE_NAME)
-
-        second.cookies.set(
-            REFRESH_COOKIE_NAME, refresh, path="/auth"
-        )
-        second.cookies.set(
-            CSRF_COOKIE_NAME, csrf, path="/"
-        )
+        copy_auth_cookies(first, second)
 
         headers = {CSRF_HEADER_NAME: csrf}
 
-        responses = await asyncio.wait_for(
-            asyncio.gather(
-                first.post("/auth/refresh", headers=headers),
-                second.post("/auth/refresh", headers=headers),
-            ),
-            timeout=10,
-        )
+        async def attempt(client, index):
+            token = contender.set(index)
+            try:
+                return await client.post("/auth/refresh", headers=headers)
+            finally:
+                contender.reset(token)
+
+        responses = await asyncio.wait_for(asyncio.gather(attempt(first, 0), attempt(second, 1)), timeout=10)
 
         assert sorted(
             response.status_code for response in responses
         ) == [200, 401]
 
-        winner = (
-            first if responses[0].status_code == 200
-            else second
-        )
+        assert responses[winner_index].status_code == 200
+        winner = (first, second)[winner_index]
 
         # Reuse detection must revoke the replacement too.
         replay = await winner.post(
@@ -232,7 +252,6 @@ async def test_concurrent_refresh_cannot_create_two_valid_tokens():
 
 @pytest.mark.asyncio
 async def test_concurrent_family_refresh_and_logout():
-    import asyncio
 
     async with AsyncClient(
         transport=ASGITransport(app=app),
@@ -244,21 +263,14 @@ async def test_concurrent_family_refresh_and_logout():
 
         await register_and_login(first)
 
-        old_refresh = first.cookies.get(REFRESH_COOKIE_NAME)
         old_csrf = first.cookies.get(CSRF_COOKIE_NAME)
+        copy_auth_cookies(first, second)
 
         rotated = await first.post(
             "/auth/refresh",
             headers={CSRF_HEADER_NAME: old_csrf},
         )
         assert rotated.status_code == 200
-
-        second.cookies.set(
-            REFRESH_COOKIE_NAME, old_refresh, path="/auth"
-        )
-        second.cookies.set(
-            CSRF_COOKIE_NAME, old_csrf, path="/"
-        )
 
         refresh, logout = await asyncio.wait_for(
             asyncio.gather(
