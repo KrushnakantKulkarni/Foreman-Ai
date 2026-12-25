@@ -43,6 +43,8 @@ class Thread(Base):
     agent_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("agents.id", ondelete="CASCADE"), nullable=False)
     status: Mapped[str] = mapped_column(String(50), nullable=False, default="idle")  # ← ONLY THIS ONE
     run_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    execution_outcome: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    execution_error_code: Mapped[str | None] = mapped_column(String(50), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
 
@@ -180,6 +182,7 @@ class IdempotencyKey(Base):
 
     request_hash = Column(String(64), nullable=False)
     status = Column(String(20), nullable=False)
+    run_id = Column(UUID(as_uuid=True), nullable=True)
     response_body = Column(JSONB, nullable=True)
 
     created_at = Column(

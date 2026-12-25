@@ -7,6 +7,7 @@ from langchain_core.messages import (
     ToolMessage,
 )
 
+from app.agents.history import active_approval_evidence, project_text_history
 from app.agents.state import (
     AgentState,
     IterationLimitError,
@@ -43,30 +44,23 @@ async def agent_node(
     if gateway is None or not model:
         raise ValueError("Agent gateway and model must be configured")
 
-    messages = []
-    if "instructions" in state:
-        messages.append(Message(role="system", content=state["instructions"]))
+    evidence_ctx = active_approval_evidence.get()
+    approval_rows, approval_map = (
+        evidence_ctx if evidence_ctx is not None else (None, None)
+    )
+    projected = project_text_history(
+        history,
+        instructions=state.get("instructions"),
+        approval_rows=approval_rows,
+        approval_map=approval_map,
+    )
+    if projected is None:
+        raise ValueError("Unsupported: Tool-call history is invalid or unresolved")
 
-    for message in history:
-        if isinstance(message, HumanMessage):
-            role = "user"
-        elif isinstance(message, SystemMessage):
-            if "instructions" in state:
-                continue
-            role = "system"
-        elif isinstance(message, AIMessage):
-            if message.tool_calls or message.invalid_tool_calls:
-                raise ValueError("Tool-call history is not supported yet")
-            role = "assistant"
-        else:
-            raise ValueError("Unsupported message type")
-
-        if not isinstance(message.content, str):
-            raise ValueError("Only text message content is supported")
-
-        messages.append(
-            Message(role=role, content=message.content)
-        )
+    messages = [
+        Message(role=item["role"], content=item["content"])
+        for item in projected
+    ]
 
     request = LLMRequest(
         messages=messages,

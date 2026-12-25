@@ -98,6 +98,12 @@ async def find_replay(
     ):
         return record.response_body
 
+    if record.status in {"failed", "outcome_unknown"}:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": f"idempotency_{record.status}"},
+        )
+
     raise HTTPException(
         status_code=409,
         detail={"code": "idempotency_in_progress"},
@@ -112,6 +118,7 @@ async def reserve_request(
     operation: str,
     key: str,
     payload: dict,
+    run_id: UUID | None = None,
     commit: bool = True,
 ) -> dict | None:
     statement = (
@@ -123,6 +130,7 @@ async def reserve_request(
             key_hash=hash_key(key),
             request_hash=fingerprint(payload),
             status="pending",
+            run_id=run_id,
         )
         .on_conflict_do_nothing(
             index_elements=[
@@ -169,6 +177,8 @@ async def complete_request(
     key: str,
     payload: dict,
     response: dict,
+    run_id: UUID | None = None,
+    commit: bool = True,
 ) -> None:
     result = await session.execute(
         update(IdempotencyKey)
@@ -181,6 +191,7 @@ async def complete_request(
             ),
             IdempotencyKey.status == "pending",
             IdempotencyKey.request_hash == fingerprint(payload),
+            *([IdempotencyKey.run_id == run_id] if run_id is not None else []),
         )
         .values(
             status="completed",
@@ -190,10 +201,52 @@ async def complete_request(
     )
 
     if result.rowcount != 1:
-        await session.rollback()
+        if commit:
+            await session.rollback()
         raise RuntimeError("Idempotency completion failed")
 
-    await session.commit()
+    if commit:
+        await session.commit()
+
+
+async def fail_request(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    thread_id: UUID,
+    operation: str,
+    key: str,
+    payload: dict,
+    status: str,
+    run_id: UUID | None = None,
+    commit: bool = True,
+) -> None:
+    if status not in {"failed", "outcome_unknown"}:
+        raise ValueError("Invalid terminal failure status")
+
+    result = await session.execute(
+        update(IdempotencyKey)
+        .where(
+            *scope_conditions(
+                user_id,
+                thread_id,
+                operation,
+                hash_key(key),
+            ),
+            IdempotencyKey.status == "pending",
+            IdempotencyKey.request_hash == fingerprint(payload),
+            *([IdempotencyKey.run_id == run_id] if run_id is not None else []),
+        )
+        .values(status=status)
+    )
+
+    if result.rowcount != 1:
+        if commit:
+            await session.rollback()
+        raise RuntimeError("Idempotency failure update failed")
+
+    if commit:
+        await session.commit()
 
 
 async def purge_completed_requests(

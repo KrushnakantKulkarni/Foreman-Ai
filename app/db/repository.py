@@ -221,6 +221,9 @@ class ThreadRepository:
         user_id: uuid.UUID,
         expected_status: str,
         new_status: str,
+        run_id: uuid.UUID | None = None,
+        outcome: str | None = None,
+        error_code: str | None = None,
     ) -> bool:
         result = await session.execute(
             update(Thread)
@@ -228,8 +231,9 @@ class ThreadRepository:
                 Thread.id == id,
                 Thread.user_id == user_id,
                 Thread.status == expected_status,
+                *([Thread.run_id == run_id] if run_id is not None else []),
             )
-            .values(status=new_status)
+            .values(status=new_status, execution_outcome=outcome, execution_error_code=error_code)
             .returning(Thread.id)
         )
         return result.scalar_one_or_none() is not None
@@ -269,6 +273,8 @@ class ThreadRepository:
             )
             .values(
                 status="running",
+                execution_outcome="running",
+                execution_error_code=None,
                 run_id=run_id or uuid.uuid4(),
             )
             .returning(Thread.id)
@@ -336,6 +342,36 @@ class ApprovalRepository:
             for approval, tool_call in result.all()
         ]
 
+    async def list_thread_approvals(
+        self,
+        session: AsyncSession,
+        *,
+        thread_id: uuid.UUID,
+        user_id: uuid.UUID,
+    ) -> list[tuple[Approval, ToolCall | None]]:
+        """Return all ownership-scoped approval evidence on a thread."""
+        result = await session.execute(
+            select(Approval, ToolCall)
+            .outerjoin(
+                ToolCall,
+                (Approval.tool_call_id == ToolCall.id)
+                & (ToolCall.thread_id == thread_id)
+                & (ToolCall.user_id == user_id),
+            )
+            .join(
+                Thread,
+                Approval.thread_id == Thread.id,
+            )
+            .where(
+                Thread.id == thread_id,
+                Thread.user_id == user_id,
+                Approval.thread_id == thread_id,
+                Approval.user_id == user_id,
+            )
+            .order_by(Approval.created_at, ToolCall.created_at, Approval.id)
+        )
+        return list(result.all())
+
     async def record_interruption(
         self,
         session: AsyncSession,
@@ -344,6 +380,7 @@ class ApprovalRepository:
         user_id: uuid.UUID,
         interrupt_id: str,
         tool_calls: list[dict],
+        run_id: uuid.UUID | None = None,
     ) -> list[uuid.UUID]:
         from app.tools.registry import get_tool
 
@@ -360,6 +397,9 @@ class ApprovalRepository:
 
         if thread is None:
             raise LookupError("Thread not found")
+
+        if run_id is not None and thread.run_id != run_id:
+            raise ValueError("Thread run mismatch")
 
         if thread.status not in {"running", "waiting_approval"}:
             raise ValueError("Invalid thread status")
@@ -439,6 +479,8 @@ class ApprovalRepository:
 
         if thread.status == "running":
             thread.status = "waiting_approval"
+            thread.execution_outcome = "waiting_approval"
+            thread.execution_error_code = None
 
         await session.flush()
         return approval_ids
@@ -452,11 +494,14 @@ class ApprovalRepository:
         interrupt_id: str,
         tool_calls: list[dict],
         run_id: uuid.UUID,
+        require_expired: bool = False,
+        allow_expired: bool = False,
+        now: datetime | None = None,
     ) -> list[Approval]:
         from app.tools.registry import get_tool
 
         approvals = []
-        now = datetime.now(timezone.utc)
+        now = datetime.now(timezone.utc) if now is None else now
 
         for call in tool_calls:
             if not get_tool(call["name"]).sensitive:
@@ -503,7 +548,10 @@ class ApprovalRepository:
             if approval.status != "pending":
                 raise ValueError("Approval is not pending")
 
-            if approval.expires_at <= now:
+            if require_expired:
+                if approval.expires_at > now:
+                    raise ValueError("Approval not expired")
+            elif not allow_expired and approval.expires_at <= now:
                 raise ValueError("Approval expired")
 
             if approval.decided_at is not None:
@@ -551,11 +599,12 @@ class ApprovalRepository:
         user_id: uuid.UUID,
         run_id: uuid.UUID,
         decision: bool,
+        now: datetime | None = None,
     ) -> bool:
         if type(decision) is not bool:
             raise ValueError("Invalid approval decision")
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(timezone.utc) if now is None else now
 
         result = await session.execute(
             update(Approval)
@@ -572,6 +621,40 @@ class ApprovalRepository:
             )
             .values(
                 status="approved" if decision else "rejected",
+                decided_at=now,
+            )
+            .returning(Approval.id)
+        )
+
+        return result.scalar_one_or_none() is not None
+
+    async def expire_pending(
+        self,
+        session: AsyncSession,
+        *,
+        approval_id: uuid.UUID,
+        thread_id: uuid.UUID,
+        user_id: uuid.UUID,
+        run_id: uuid.UUID,
+        now: datetime | None = None,
+    ) -> bool:
+        now = datetime.now(timezone.utc) if now is None else now
+
+        result = await session.execute(
+            update(Approval)
+            .where(
+                Approval.id == approval_id,
+                Approval.thread_id == thread_id,
+                Approval.user_id == user_id,
+                Approval.run_id == run_id,
+                Approval.status == "pending",
+                Approval.expires_at <= now,
+                Approval.decided_at.is_(None),
+                Approval.execution_started_at.is_(None),
+                Approval.executed_at.is_(None),
+            )
+            .values(
+                status="expired",
                 decided_at=now,
             )
             .returning(Approval.id)

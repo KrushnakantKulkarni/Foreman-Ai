@@ -469,7 +469,8 @@ async def test_invalid_provider_proposal_fails_closed(
 
         thread = await db_session.get(Thread, thread_id)
 
-        assert thread.status == "running"
+        assert thread.status == "blocked"
+        assert thread.execution_outcome == "failed"
         assert thread.run_id is not None
 
         for model in (Approval, ToolCall):
@@ -489,7 +490,8 @@ async def test_invalid_provider_proposal_fails_closed(
         )
 
         assert reservation is not None
-        assert reservation.status == "pending"
+        assert reservation.status == "failed"
+        assert reservation.run_id == thread.run_id
 
         for key in (
             headers["Idempotency-Key"],
@@ -691,7 +693,7 @@ async def test_resume_reservation_survives_handler_failure(
         )
 
         assert replay.status_code == 409, replay.text
-        assert replay.json()["code"] == "idempotency_in_progress"
+        assert replay.json()["code"] == "idempotency_outcome_unknown"
 
         duplicate = await failure_client.post(
             url,
@@ -716,7 +718,8 @@ async def test_resume_reservation_survives_handler_failure(
     assert approval.execution_started_at is not None
     assert approval.executed_at is None
     assert call.result is None
-    assert thread.status == "running"
+    assert thread.status == "blocked"
+    assert thread.execution_outcome == "outcome_unknown"
 
     records = (
         await db_session.execute(
@@ -731,7 +734,7 @@ async def test_resume_reservation_survives_handler_failure(
 
     assert sorted(records) == [
         ("invoke", "completed"),
-        ("resume", "pending"),
+        ("resume", "outcome_unknown"),
     ], f"Unexpected idempotency records: {records}"
 
     handler.assert_awaited_once_with(**EMAIL_ARGS)

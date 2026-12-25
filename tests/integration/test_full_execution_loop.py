@@ -667,7 +667,8 @@ async def test_sensitive_http_execution_loop(
                 assert approval.execution_started_at is not None
                 assert approval.executed_at is None
                 assert call.result is None
-                assert thread.status == "running"
+                assert thread.status == "blocked"
+                assert thread.execution_outcome == "outcome_unknown"
                 assert thread.run_id == run_id
 
             if failed_event == "SESSION_OPEN":
@@ -788,6 +789,7 @@ async def test_sensitive_http_execution_loop(
 
         assert resumed.json() == {
             "thread_id": str(thread_id),
+            "run_id": str(run_id),
             "status": "idle",
             "approval_decision": decision,
         }

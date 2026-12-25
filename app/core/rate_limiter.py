@@ -86,6 +86,7 @@ async def enforce_rate_limit(
 
 import asyncio
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from uuid import uuid4
 
 import structlog
@@ -96,6 +97,10 @@ logger = structlog.get_logger()
 INVOKE_CONCURRENCY_LIMIT = 2
 INVOKE_TIMEOUT_SECONDS = 120
 INVOKE_LEASE_SECONDS = 180
+
+active_timeout: ContextVar[asyncio.Timeout | None] = ContextVar(
+    "active_timeout", default=None
+)
 
 
 ACQUIRE_LEASE_SCRIPT = """
@@ -151,8 +156,10 @@ async def invoke_concurrency(user_id):
             headers={"Retry-After": "5"},
         )
 
+    timeout = asyncio.timeout(INVOKE_TIMEOUT_SECONDS)
+    token = active_timeout.set(timeout)
     try:
-        async with asyncio.timeout(INVOKE_TIMEOUT_SECONDS):
+        async with timeout:
             yield
 
     except TimeoutError:
@@ -162,6 +169,7 @@ async def invoke_concurrency(user_id):
         ) from None
 
     finally:
+        active_timeout.reset(token)
         try:
             await redis_command(
                 "EVAL",

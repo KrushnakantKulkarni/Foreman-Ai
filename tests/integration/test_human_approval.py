@@ -580,6 +580,7 @@ async def test_invoke_http_success(
         assert response.json() == {
             "thread_id": str(thread_id),
             "status": "idle",
+            "run_id": str(uuid.UUID(response.json()["run_id"])),
             "assistant_response": "Hello from Foreman",
         }
 
@@ -662,6 +663,7 @@ async def test_authorized_resume(
         )
 
         assert result == {
+            "run_id": str(identity["run_id"]),
             "thread_id": str(thread_id),
             "status": "idle",
             "approval_decision": decision,
@@ -1154,7 +1156,8 @@ async def test_failed_handler_is_not_reexecuted(
         assert approval.execution_started_at is not None
         assert approval.executed_at is None
         assert call.result is None
-        assert thread.status == "running"
+        assert thread.status == "blocked"
+        assert thread.execution_outcome == "outcome_unknown"
 
     handler.assert_awaited_once()
     gateway.chat.assert_awaited_once()
@@ -1207,6 +1210,7 @@ async def test_resume_http_success(
         assert response.status_code == 200
         assert response.json() == {
             "thread_id": str(thread_id),
+            "run_id": payload["run_id"],
             "status": "idle",
             "approval_decision": decision,
         }
@@ -1601,6 +1605,13 @@ async def test_unsupported_history_does_not_reserve_execution(
 
         assert rejected.status_code == 200, rejected.text
 
+        # Corrupt approval back to pending so history is genuinely unresolved.
+        async with AsyncSessionLocal() as session:
+            approval = await session.get(Approval, identity["approval_ids"][0])
+            approval.status = "pending"
+            approval.decided_at = None
+            await session.commit()
+
         headers = {"Idempotency-Key": str(uuid.uuid4())}
 
         for _ in range(2):
@@ -1686,6 +1697,13 @@ async def test_concurrent_unsupported_history(
     )
 
     assert rejected.status_code == 200, rejected.text
+
+    # Corrupt approval back to pending so history is genuinely unresolved.
+    async with AsyncSessionLocal() as session:
+        approval = await session.get(Approval, identity["approval_ids"][0])
+        approval.status = "pending"
+        approval.decided_at = None
+        await session.commit()
 
     responses = await asyncio.wait_for(
         asyncio.gather(*[
@@ -1871,6 +1889,12 @@ async def test_invoke_rechecks_history_after_initial_admission(
                 graph=graph,
             )
 
+            # Corrupt approval back to pending so history is genuinely unresolved.
+            approval = await session.get(Approval, uuid.UUID(first["approval_ids"][0]))
+            approval.status = "pending"
+            approval.decided_at = None
+            await session.commit()
+
         continue_request.set()
 
         response = await asyncio.wait_for(
@@ -1909,3 +1933,42 @@ async def test_invoke_rechecks_history_after_initial_admission(
             )
 
         await checkpointer.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["timeout", "cancel"])
+@pytest.mark.parametrize("decision", [True, False])
+async def test_resume_termination_preserves_claims(
+    setup_and_teardown_db, owned_thread, interrupted_thread, monkeypatch, mode, decision,
+):
+    from app.agents import execution
+    owner, tid = owned_thread
+    graph, _, identity = interrupted_thread
+    entered = asyncio.Event()
+
+    async def blocked_resume(**kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(execution, "resume_interrupted_graph", blocked_resume)
+    monkeypatch.setattr(execution, "EXECUTION_TIMEOUT_SECONDS", .1 if mode == "timeout" else 10)
+    async with setup_and_teardown_db() as session:
+        task = asyncio.create_task(execution.resume_thread(
+            session, thread_id=tid, user_id=owner, decision=decision, graph=graph, **identity,
+        ))
+        await asyncio.wait_for(entered.wait(), 3)
+        if mode == "cancel":
+            task.cancel()
+        with pytest.raises((TimeoutError, asyncio.CancelledError)):
+            await task
+    async with setup_and_teardown_db() as session:
+        thread = await session.get(Thread, tid)
+        assert thread.status == "blocked"
+        assert thread.execution_outcome == ("outcome_unknown" if decision else "failed")
+        approval = await session.get(Approval, identity["approval_ids"][0])
+        assert (approval.execution_started_at is not None) is decision
+        assert (approval.executed_at is not None) is decision
+        with pytest.raises(HTTPException):
+            await execution.resume_thread(
+                session, thread_id=tid, user_id=owner, decision=decision, graph=graph, **identity,
+            )

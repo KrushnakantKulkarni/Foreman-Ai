@@ -1,17 +1,34 @@
-from app.agents.history import assistant_response
+import asyncio
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+
+from app.agents.history import (
+    active_approval_evidence,
+    assistant_response,
+    collect_approval_map,
+    snapshot_approval_evidence,
+)
 from uuid import UUID, uuid4
 from langgraph.types import Command
 
 from fastapi import HTTPException
+from fastapi.encoders import jsonable_encoder
 from langchain_core.messages import HumanMessage
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.idempotency import (
+    complete_request,
+    fail_request,
+    find_replay,
+    reserve_request,
+)
 from app.db.repository import (
     AgentRepository,
     ApprovalRepository,
     ThreadRepository,
 )
 from app.core.config import settings
+from app.core.rate_limiter import active_timeout
 from app.tools.registry import ToolExecutionError, get_tool, supports_tools
 from app.tools.audit import execute_audited
 
@@ -19,6 +36,68 @@ from app.tools.audit import execute_audited
 thread_repo = ThreadRepository()
 agent_repo = AgentRepository()
 approval_repo = ApprovalRepository()
+
+
+EXECUTION_TIMEOUT_SECONDS = 120
+CLEANUP_TIMEOUT_SECONDS = 5
+
+
+async def _rollback_bounded(session: AsyncSession) -> bool:
+    try:
+        async with asyncio.timeout(CLEANUP_TIMEOUT_SECONDS):
+            await session.rollback()
+        return True
+    except Exception:
+        return False
+
+
+@asynccontextmanager
+async def execution_lifecycle(
+    session,
+    *,
+    thread_id,
+    user_id,
+    run_id,
+    uncertain=False,
+    idempotency: dict | None = None,
+):
+    outer_timeout = active_timeout.get()
+    try:
+        async with asyncio.timeout(EXECUTION_TIMEOUT_SECONDS):
+            yield
+    except (Exception, asyncio.CancelledError) as exc:
+        # Recovery cannot establish termination of a worker still marked running.
+        timed_out = isinstance(exc, TimeoutError) or (
+            isinstance(exc, asyncio.CancelledError)
+            and outer_timeout is not None
+            and outer_timeout.expired()
+        )
+        code = (
+            "execution_timeout" if timed_out
+            else "execution_cancelled" if isinstance(exc, asyncio.CancelledError)
+            else "execution_failed"
+        )
+        outcome = "outcome_unknown" if uncertain else "failed"
+        if await _rollback_bounded(session):
+            try:
+                async with asyncio.timeout(CLEANUP_TIMEOUT_SECONDS):
+                    changed = await thread_repo.compare_and_set_status(
+                        session, id=thread_id, user_id=user_id, run_id=run_id,
+                        expected_status="running", new_status="blocked",
+                        outcome=outcome, error_code=code,
+                    )
+                    if changed and idempotency is not None:
+                        await fail_request(
+                            session,
+                            **idempotency,
+                            status=outcome,
+                            run_id=run_id,
+                            commit=False,
+                        )
+                    await session.commit()
+            except Exception:
+                await _rollback_bounded(session)
+        raise
 
 
 def require_supported_tools(names):
@@ -35,62 +114,97 @@ async def invoke_thread(
     graph=None,
     graph_factory=None,
     run_id: UUID | None = None,
+    idempotency: dict | None = None,
 ) -> dict:
     """Acquire an owned thread and run its configured graph."""
 
-    thread = await thread_repo.lock_owned_thread(
-        session,
-        id=thread_id,
-        user_id=user_id,
-    )
-
-    if thread is None:
-        raise HTTPException(
-            status_code=404,
-            detail={"code": "thread_not_found"},
+    try:
+        # Strict lock order: threads -> agents -> idempotency_keys.
+        thread = await thread_repo.lock_owned_thread(
+            session,
+            id=thread_id,
+            user_id=user_id,
         )
 
-    agent = await agent_repo.get_by_id(
-        session,
-        id=thread.agent_id,
-        for_update=True,
-        user_id=user_id,
-    )
+        if thread is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "thread_not_found"},
+            )
 
-    if agent is None:
-        raise HTTPException(
-            status_code=404,
-            detail={"code": "agent_not_found"},
+        if idempotency is not None:
+            replay = await find_replay(session, **idempotency)
+            if replay is not None:
+                await _rollback_bounded(session)
+                return replay
+
+        agent = await agent_repo.get_by_id(
+            session,
+            id=thread.agent_id,
+            for_update=True,
+            user_id=user_id,
         )
 
-    allowed_tools = frozenset(agent.allowed_tools)
-    instructions = agent.instructions
-    require_supported_tools(allowed_tools)
+        if agent is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "agent_not_found"},
+            )
 
-    if (graph is None) == (graph_factory is None):
-        raise ValueError("Provide exactly one graph or graph factory")
+        allowed_tools = frozenset(agent.allowed_tools)
+        instructions = agent.instructions
+        require_supported_tools(allowed_tools)
 
-    if graph_factory is not None:
-        graph = graph_factory(allowed_tools)
+        if (graph is None) == (graph_factory is None):
+            raise ValueError("Provide exactly one graph or graph factory")
 
-    run_id = run_id or uuid4()
+        if graph_factory is not None:
+            graph = graph_factory(allowed_tools)
 
-    acquired = await thread_repo.acquire(
-        session,
-        id=thread_id,
-        user_id=user_id,
-        run_id=run_id,
-    )
+        run_id = run_id or uuid4()
 
-    if not acquired:
-        await session.rollback()
-
-        raise HTTPException(
-            status_code=409,
-            detail={"code": "thread_busy"},
+        acquired = await thread_repo.acquire(
+            session,
+            id=thread_id,
+            user_id=user_id,
+            run_id=run_id,
         )
 
-    await session.commit()
+        if not acquired:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "thread_busy"},
+            )
+
+        if idempotency is not None:
+            replay = await reserve_request(
+                session,
+                **idempotency,
+                run_id=run_id,
+                commit=False,
+            )
+            if replay is not None:
+                await _rollback_bounded(session)
+                return replay
+
+        approval_evidence = snapshot_approval_evidence(
+            await approval_repo.list_thread_approvals(
+                session,
+                thread_id=thread_id,
+                user_id=user_id,
+            )
+        )
+        approval_map = (
+            await collect_approval_map(graph, {"configurable": {"thread_id": str(thread_id)}}, thread_id)
+            if approval_evidence
+            else {}
+        )
+
+        await session.commit()
+
+    except BaseException:
+        await _rollback_bounded(session)
+        raise
 
     config = {
         "configurable": {
@@ -98,17 +212,28 @@ async def invoke_thread(
         }
     }
 
-    try:
-        result = await graph.ainvoke(
-            {
-                "messages": [HumanMessage(content=message)],
-                "iteration_count": 0,
-                "instructions": instructions,
-                "run_id": str(run_id),
-            },
-            config=config,
-            durability="sync",
-        )
+    async with execution_lifecycle(
+        session,
+        thread_id=thread_id,
+        user_id=user_id,
+        run_id=run_id,
+        uncertain=False,
+        idempotency=idempotency,
+    ):
+        evidence_token = active_approval_evidence.set((approval_evidence, approval_map))
+        try:
+            result = await graph.ainvoke(
+                {
+                    "messages": [HumanMessage(content=message)],
+                    "iteration_count": 0,
+                    "instructions": instructions,
+                    "run_id": str(run_id),
+                },
+                config=config,
+                durability="sync",
+            )
+        finally:
+            active_approval_evidence.reset(evidence_token)
 
         interruptions = result.get("__interrupt__", ())
 
@@ -140,11 +265,10 @@ async def invoke_thread(
                 user_id=user_id,
                 interrupt_id=interruption.id,
                 tool_calls=tool_calls,
+                run_id=run_id,
             )
 
-            await session.commit()
-
-            return {
+            response = {
                 "thread_id": str(thread_id),
                 "status": "waiting_approval",
                 "run_id": str(run_id),
@@ -154,30 +278,53 @@ async def invoke_thread(
                 ],
             }
 
+            if idempotency is not None:
+                await complete_request(
+                    session,
+                    **idempotency,
+                    response=jsonable_encoder(response),
+                    run_id=run_id,
+                    commit=False,
+                )
+
+            await session.commit()
+
+            return response
+
         released = await thread_repo.compare_and_set_status(
             session,
             id=thread_id,
             user_id=user_id,
             expected_status="running",
+            run_id=run_id,
+            outcome="completed",
             new_status="idle",
         )
 
         if not released:
             raise RuntimeError("Thread release failed")
 
-        await session.commit()
-
-        return {
+        response = {
             "thread_id": str(thread_id),
             "status": "idle",
+            "run_id": str(run_id),
             "assistant_response": assistant_response(
                 result.get("messages", [])
             ),
         }
 
-    except Exception:
-        await session.rollback()
-        raise
+        if idempotency is not None:
+            await complete_request(
+                session,
+                **idempotency,
+                response=jsonable_encoder(response),
+                run_id=run_id,
+                commit=False,
+            )
+
+        await session.commit()
+
+        return response
 
 
 
@@ -242,16 +389,19 @@ async def resume_thread(
     run_id: UUID,
     approval_ids: list[UUID],
     graph,
+    expire: bool = False,
+    idempotency: dict | None = None,
 ) -> dict:
     """Authorize and resume an owned interrupted thread."""
 
-    if type(decision) is not bool:
+    if type(decision) is not bool or (expire and decision):
         raise HTTPException(
             status_code=422,
             detail={"code": "invalid_decision"},
         )
 
     try:
+        # Strict lock order: threads -> agents -> approvals/tool_calls -> idempotency_keys.
         thread = await thread_repo.lock_owned_thread(
             session,
             id=thread_id,
@@ -263,6 +413,12 @@ async def resume_thread(
                 status_code=404,
                 detail={"code": "thread_not_found"},
             )
+
+        if idempotency is not None:
+            replay = await find_replay(session, **idempotency)
+            if replay is not None:
+                await _rollback_bounded(session)
+                return replay
 
         if thread.run_id != run_id:
             raise ValueError("Thread run mismatch")
@@ -288,6 +444,8 @@ async def resume_thread(
             id=thread_id,
             user_id=user_id,
             expected_status="waiting_approval",
+            run_id=run_id,
+            outcome="running",
             new_status="running",
         )
 
@@ -361,6 +519,8 @@ async def resume_thread(
 
             prepared.append((tool.handler, dict(arguments)))
 
+        now = datetime.now(timezone.utc)
+
         approvals = await approval_repo.validate_pending_interruption(
             session,
             thread_id=thread_id,
@@ -368,6 +528,9 @@ async def resume_thread(
             interrupt_id=interruption.id,
             tool_calls=tool_calls,
             run_id=run_id,
+            require_expired=expire,
+            allow_expired=not decision and not expire,
+            now=now,
         )
 
         expected_ids = [approval.id for approval in approvals]
@@ -379,15 +542,33 @@ async def resume_thread(
         ):
             raise ValueError("Approval identity mismatch")
 
-        for approval_id in expected_ids:
-            changed = await approval_repo.decide_pending(
-                session,
-                approval_id=approval_id,
-                thread_id=thread_id,
-                user_id=user_id,
-                run_id=run_id,
-                decision=decision,
-            )
+        expired_ids = []
+        rejected_ids = []
+
+        for approval in approvals:
+            approval_id = approval.id
+            if expire or (not decision and approval.expires_at <= now):
+                changed = await approval_repo.expire_pending(
+                    session,
+                    approval_id=approval_id,
+                    thread_id=thread_id,
+                    user_id=user_id,
+                    run_id=run_id,
+                    now=now,
+                )
+                expired_ids.append(approval_id)
+            else:
+                changed = await approval_repo.decide_pending(
+                    session,
+                    approval_id=approval_id,
+                    thread_id=thread_id,
+                    user_id=user_id,
+                    run_id=run_id,
+                    decision=decision,
+                    now=now,
+                )
+                if not decision:
+                    rejected_ids.append(approval_id)
 
             if not changed:
                 raise ValueError("Approval decision conflict")
@@ -404,21 +585,40 @@ async def resume_thread(
                 if not claimed:
                     raise ValueError("Execution claim conflict")
 
+        if idempotency is not None:
+            replay = await reserve_request(
+                session,
+                **idempotency,
+                run_id=run_id,
+                commit=False,
+            )
+            if replay is not None:
+                await _rollback_bounded(session)
+                return replay
+
         await session.commit()
 
     except (ValueError, ToolExecutionError) as exc:
-        await session.rollback()
+        await _rollback_bounded(session)
 
         raise HTTPException(
             status_code=409,
             detail={"code": "approval_not_resumable"},
         ) from exc
 
-    except Exception:
-        await session.rollback()
+    except BaseException:
+        # Never undo a claim that commit() may already have made durable.
+        await _rollback_bounded(session)
         raise
 
-    try:
+    async with execution_lifecycle(
+        session,
+        thread_id=thread_id,
+        user_id=user_id,
+        run_id=run_id,
+        uncertain=decision,
+        idempotency=idempotency,
+    ):
         if decision:
             for approval_id, (handler, arguments) in zip(
                 expected_ids, prepared, strict=True
@@ -450,25 +650,51 @@ async def resume_thread(
             decision=decision,
         )
 
+        outcome = (
+            "completed" if decision
+            else "expired" if expired_ids and not rejected_ids
+            else "rejected_with_expired" if expired_ids
+            else "rejected"
+        )
+
         released = await thread_repo.compare_and_set_status(
             session,
             id=thread_id,
             user_id=user_id,
             expected_status="running",
+            run_id=run_id,
+            outcome=outcome,
             new_status="idle",
         )
 
         if not released:
             raise RuntimeError("Thread release failed")
 
+        if expire:
+            response = {
+                "thread_id": str(thread_id),
+                "status": "idle",
+                "run_id": str(run_id),
+                "execution_outcome": "expired",
+                "approval_ids": [str(aid) for aid in expected_ids],
+            }
+        else:
+            response = {
+                "thread_id": str(thread_id),
+                "status": "idle",
+                "run_id": str(run_id),
+                "approval_decision": decision,
+            }
+
+        if idempotency is not None:
+            await complete_request(
+                session,
+                **idempotency,
+                response=jsonable_encoder(response),
+                run_id=run_id,
+                commit=False,
+            )
+
         await session.commit()
 
-        return {
-            "thread_id": str(thread_id),
-            "status": "idle",
-            "approval_decision": decision,
-        }
-
-    except Exception:
-        await session.rollback()
-        raise
+        return response

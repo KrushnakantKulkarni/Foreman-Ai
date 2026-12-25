@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone
 from typing import Annotated
 from uuid import UUID, uuid4
@@ -14,11 +15,7 @@ from app.checkpointer.postgres_saver import get_checkpointer
 from app.core.config import settings
 from app.core.demo_access import require_demo_access
 from app.core.feature_flags import require_invokes_enabled
-from app.core.idempotency import (
-    find_replay,
-    reserve_request,
-    complete_request,
-)
+from app.core.idempotency import find_replay
 from app.core.rate_limiter import enforce_rate_limit, invoke_concurrency
 from app.core.observability import observe, execution_metadata
 from app.db.repository import AgentRepository, ApprovalRepository, ThreadRepository
@@ -50,6 +47,8 @@ class ThreadResponse(BaseModel):
     agent_id: UUID
     status: str
     run_id: UUID | None
+    execution_outcome: str | None = None
+    execution_error_code: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -423,7 +422,7 @@ async def invoke(
         try:
             await checkpointer.setup()
 
-            from app.agents.history import supports_text_history
+            from app.agents.history import collect_approval_map, supports_text_history
 
             locked_thread = await thread_repo.lock_owned_thread(
                 session,
@@ -472,22 +471,30 @@ async def invoke(
                     detail={"code": "history_unavailable"},
                 )
 
+            approval_rows = await ApprovalRepository().list_thread_approvals(
+                session,
+                thread_id=thread_id,
+                user_id=current_user,
+            )
+            approval_map = (
+                await collect_approval_map(
+                    history_graph,
+                    {"configurable": {"thread_id": str(thread_id)}},
+                    thread_id,
+                )
+                if approval_rows
+                else {}
+            )
+
             if not supports_text_history(
-                snapshot.values.get("messages", [])
+                snapshot.values.get("messages", []),
+                approval_rows=approval_rows,
+                approval_map=approval_map,
             ):
                 raise HTTPException(
                     status_code=409,
                     detail={"code": "unsupported_history"},
                 )
-
-            if idempotency_key is not None:
-                replay = await reserve_request(
-                    session,
-                    **idempotency_scope,
-                    commit=False,
-                )
-                if replay is not None:
-                    return replay
 
             run_id = uuid4()
             metering_agent_id = locked_thread.agent_id
@@ -552,23 +559,15 @@ async def invoke(
                 as_type="agent",
                 metadata=execution_metadata(current_user, thread_id, run_id),
             ):
-                result = await invoke_thread(
+                return await invoke_thread(
                     session,
                     thread_id=thread_id,
                     user_id=current_user,
                     message=payload.message,
                     graph_factory=graph_factory,
                     run_id=run_id,
+                    idempotency=idempotency_scope if idempotency_key is not None else None,
                 )
-
-                if idempotency_key is not None:
-                    await complete_request(
-                        session,
-                        **idempotency_scope,
-                        response=jsonable_encoder(result),
-                    )
-
-                return result
 
         finally:
             await checkpointer.close()
@@ -592,87 +591,261 @@ async def resume_agent_thread(
         str | None, Header(alias="Idempotency-Key")
     ] = None,
 ):
-    from app.agents.execution import resume_thread
-
-    thread = await ThreadRepository().get_by_id(
-        session,
-        id=thread_id,
-        user_id=user_id,
+    from app.agents.execution import (
+        CLEANUP_TIMEOUT_SECONDS,
+        EXECUTION_TIMEOUT_SECONDS,
+        resume_thread,
     )
+    from app.core.rate_limiter import active_timeout
 
-    if thread is None:
-        raise HTTPException(
-            status_code=404,
-            detail={"code": "thread_not_found"},
-        )
-
-    if request.decision:
-        await require_demo_access(session, user_id)
-
-    idempotency_scope = {
-        "user_id": user_id,
-        "thread_id": thread_id,
-        "operation": "resume",
-        "key": idempotency_key,
-        "payload": request.model_dump(mode="json"),
-    }
-
-    if idempotency_key is not None:
-        replay = await find_replay(session, **idempotency_scope)
-        if replay is not None:
-            return replay
-
-    if thread.run_id != request.run_id:
-        raise HTTPException(
-            status_code=409,
-            detail={"code": "approval_not_resumable"},
-        )
-
-    trusted_run_id = thread.run_id
-
-    await session.rollback()
-
-    if idempotency_key is not None:
-        replay = await reserve_request(
-            session,
-            **idempotency_scope,
-            commit=False,
-        )
-        if replay is not None:
-            return replay
-
-    checkpointer = get_checkpointer()
+    timeout = asyncio.timeout(EXECUTION_TIMEOUT_SECONDS)
+    token = active_timeout.set(timeout)
+    checkpointer = None
 
     try:
-        await checkpointer.setup()
-
-        graph = compile_agent_graph(
-            checkpointer.saver,
-        )
-
-        with observe(
-            "foreman.resume",
-            as_type="agent",
-            metadata=execution_metadata(user_id, thread_id, trusted_run_id),
-        ):
-            result = await resume_thread(
+        async with timeout:
+            thread = await ThreadRepository().get_by_id(
                 session,
-                thread_id=thread_id,
+                id=thread_id,
                 user_id=user_id,
-                run_id=request.run_id,
-                approval_ids=request.approval_ids,
-                decision=request.decision,
-                graph=graph,
             )
 
-            if idempotency_key is not None:
-                await complete_request(
-                    session,
-                    **idempotency_scope,
-                    response=jsonable_encoder(result),
+            if thread is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail={"code": "thread_not_found"},
                 )
 
-            return result
+            if request.decision:
+                await require_demo_access(session, user_id)
 
+            idempotency_scope = {
+                "user_id": user_id,
+                "thread_id": thread_id,
+                "operation": "resume",
+                "key": idempotency_key,
+                "payload": request.model_dump(mode="json"),
+            }
+
+            if idempotency_key is not None:
+                replay = await find_replay(session, **idempotency_scope)
+                if replay is not None:
+                    return replay
+
+            if thread.run_id != request.run_id:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "approval_not_resumable"},
+                )
+
+            trusted_run_id = thread.run_id
+
+            await session.rollback()
+
+            checkpointer = get_checkpointer()
+            await checkpointer.setup()
+
+            graph = compile_agent_graph(
+                checkpointer.saver,
+            )
+
+            with observe(
+                "foreman.resume",
+                as_type="agent",
+                metadata=execution_metadata(user_id, thread_id, trusted_run_id),
+            ):
+                return await resume_thread(
+                    session,
+                    thread_id=thread_id,
+                    user_id=user_id,
+                    run_id=request.run_id,
+                    approval_ids=request.approval_ids,
+                    decision=request.decision,
+                    graph=graph,
+                    idempotency=idempotency_scope if idempotency_key is not None else None,
+                )
+
+    except TimeoutError:
+        raise HTTPException(
+            status_code=504,
+            detail={"code": "resume_timeout"},
+        ) from None
+
+    finally:
+        active_timeout.reset(token)
+        if checkpointer is not None:
+            try:
+                async with asyncio.timeout(CLEANUP_TIMEOUT_SECONDS):
+                    await checkpointer.close()
+            except Exception:
+                pass
+
+
+class ExpireApprovalsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: UUID
+    approval_ids: list[UUID] = Field(min_length=1, max_length=10)
+
+
+@router.post("/{thread_id}/approvals/expire")
+async def expire_thread_approvals(
+    thread_id: UUID,
+    request: ExpireApprovalsRequest,
+    user_id: UUID = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+    idempotency_key: Annotated[
+        str | None, Header(alias="Idempotency-Key")
+    ] = None,
+):
+    from app.agents.execution import (
+        CLEANUP_TIMEOUT_SECONDS,
+        EXECUTION_TIMEOUT_SECONDS,
+        resume_thread,
+    )
+    from app.core.rate_limiter import active_timeout
+
+    timeout = asyncio.timeout(EXECUTION_TIMEOUT_SECONDS)
+    token = active_timeout.set(timeout)
+    checkpointer = None
+
+    try:
+        async with timeout:
+            thread = await thread_repo.get_by_id(
+                session,
+                id=thread_id,
+                user_id=user_id,
+            )
+
+            if thread is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail={"code": "thread_not_found"},
+                )
+
+            idempotency_scope = {
+                "user_id": user_id,
+                "thread_id": thread_id,
+                "operation": "expire",
+                "key": idempotency_key,
+                "payload": request.model_dump(mode="json"),
+            }
+
+            if idempotency_key is not None:
+                replay = await find_replay(session, **idempotency_scope)
+                if replay is not None:
+                    return replay
+
+            if thread.run_id != request.run_id:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "approval_not_resumable"},
+                )
+
+            trusted_run_id = thread.run_id
+            await session.rollback()
+
+            checkpointer = get_checkpointer()
+            await checkpointer.setup()
+            graph = compile_agent_graph(checkpointer.saver)
+
+            with observe(
+                "foreman.expire_approvals",
+                as_type="agent",
+                metadata=execution_metadata(user_id, thread_id, trusted_run_id),
+            ):
+                return await resume_thread(
+                    session,
+                    thread_id=thread_id,
+                    user_id=user_id,
+                    run_id=request.run_id,
+                    approval_ids=request.approval_ids,
+                    decision=False,
+                    graph=graph,
+                    expire=True,
+                    idempotency=idempotency_scope if idempotency_key is not None else None,
+                )
+
+    except TimeoutError:
+        raise HTTPException(
+            status_code=504,
+            detail={"code": "resume_timeout"},
+        ) from None
+
+    finally:
+        active_timeout.reset(token)
+        if checkpointer is not None:
+            try:
+                async with asyncio.timeout(CLEANUP_TIMEOUT_SECONDS):
+                    await checkpointer.close()
+            except Exception:
+                pass
+
+
+class RecoverRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    run_id: UUID
+
+
+@router.post("/{thread_id}/recover", response_model=ThreadResponse)
+async def recover_thread(
+    thread_id: UUID,
+    request: RecoverRequest,
+    current_user: UUID = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    thread = await thread_repo.lock_owned_thread(session, id=thread_id, user_id=current_user)
+    if thread is None:
+        raise HTTPException(404, detail={"code": "thread_not_found"})
+    if thread.run_id != request.run_id:
+        raise HTTPException(409, detail={"code": "execution_run_mismatch"})
+    # Running includes crashed workers whose termination is unverified.
+    if thread.status != "blocked":
+        raise HTTPException(409, detail={"code": "execution_not_recoverable"})
+    checkpointer = get_checkpointer()
+    try:
+        await checkpointer.setup()
+        graph = compile_agent_graph(checkpointer.saver)
+        snapshot = await graph.aget_state({"configurable": {"thread_id": str(thread_id)}})
+        from app.agents.history import (
+            assistant_response,
+            collect_approval_map,
+            supports_text_history,
+        )
+        approval_rows = await ApprovalRepository().list_thread_approvals(
+            session, thread_id=thread_id, user_id=current_user,
+        )
+        approval_map = (
+            await collect_approval_map(
+                graph,
+                {"configurable": {"thread_id": str(thread_id)}},
+                thread_id,
+            )
+            if approval_rows
+            else {}
+        )
+        if (snapshot.values.get("run_id") != str(request.run_id)
+                or snapshot.next or snapshot.tasks
+                or assistant_response(snapshot.values.get("messages", [])) is None
+                or not supports_text_history(
+                    snapshot.values.get("messages", []),
+                    approval_rows=approval_rows,
+                    approval_map=approval_map,
+                )):
+            raise HTTPException(409, detail={"code": "checkpoint_inconsistent"})
+        if await ApprovalRepository().count_current_approvals(
+            session, thread_id=thread_id, user_id=current_user, run_id=request.run_id,
+        ):
+            raise HTTPException(409, detail={"code": "approval_not_resumable"})
+        changed = await thread_repo.compare_and_set_status(
+            session, id=thread_id, user_id=current_user, run_id=request.run_id,
+            expected_status="blocked", new_status="idle",
+            outcome=thread.execution_outcome, error_code=thread.execution_error_code,
+        )
+        if not changed:
+            raise HTTPException(409, detail={"code": "execution_not_recoverable"})
+        await session.commit()
+        await session.refresh(thread)
+        return thread
     finally:
         await checkpointer.close()
