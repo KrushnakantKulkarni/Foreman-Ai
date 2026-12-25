@@ -19,3 +19,6 @@ class AgentState(TypedDict):
     iteration_count: NotRequired[int]
     approval_decision: NotRequired[bool]
     run_id: NotRequired[str]
+    allowed_tools: NotRequired[tuple[str, ...]]
+    rag_used: NotRequired[bool]
+    rag_sources: NotRequired[list[dict]]

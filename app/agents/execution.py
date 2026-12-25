@@ -103,6 +103,10 @@ async def execution_lifecycle(
 def require_supported_tools(names):
     if not supports_tools(settings.llm_provider, names):
         raise HTTPException(409, detail={"code": "unsupported_agent_tools"})
+    if "search_knowledge_base" in names and (
+        not settings.openai_api_key or not settings.openai_api_key.strip()
+    ):
+        raise HTTPException(503, detail={"code": "embedding_provider_not_configured"})
 
 
 async def invoke_thread(
@@ -228,6 +232,9 @@ async def invoke_thread(
                     "iteration_count": 0,
                     "instructions": instructions,
                     "run_id": str(run_id),
+                    "allowed_tools": tuple(sorted(allowed_tools)),
+                    "rag_used": False,
+                    "rag_sources": [],
                 },
                 config=config,
                 durability="sync",
@@ -312,6 +319,8 @@ async def invoke_thread(
                 result.get("messages", [])
             ),
         }
+        if result.get("rag_used") is True:
+            response["sources"] = result.get("rag_sources", [])
 
         if idempotency is not None:
             await complete_request(

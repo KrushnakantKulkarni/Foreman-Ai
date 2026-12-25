@@ -194,7 +194,7 @@ async def test_unimplemented_tool_returns_refusal():
 
 # FR-062
 @pytest.mark.asyncio
-async def test_multiple_results_preserve_call_ids():
+async def test_multiple_rag_proposals_are_rejected_before_execution():
     search = AsyncMock(return_value=["document"])
 
     executor = ToolExecutor(
@@ -215,17 +215,9 @@ async def test_multiple_results_preserve_call_ids():
         ),
     )
 
-    result = await tool_node(state, executor)
-
-    assert [
-        message.tool_call_id
-        for message in result["messages"]
-    ] == ["call-1", "call-2"]
-
-    assert [
-        call.args[0]
-        for call in search.await_args_list
-    ] == ["Python", "FastAPI"]
+    with pytest.raises(ToolExecutionError, match="Invalid knowledge-base proposal batch"):
+        await tool_node(state, executor)
+    search.assert_not_awaited()
 
 
 @pytest.mark.asyncio

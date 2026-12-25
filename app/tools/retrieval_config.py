@@ -1,93 +1,40 @@
-"""
-Configuration for retrieval quality tuning.
+"""Validated bounded configuration for vector and hybrid retrieval."""
 
-This module provides a validated dataclass for controlling retrieval parameters:
-- top_k: how many results to return
-- threshold: minimum similarity score (0.0 to 1.0)
-- vector_weight: weight for vector similarity in hybrid search (0.0 to 1.0)
-- keyword_weight: weight for keyword matching in hybrid search (0.0 to 1.0)
-
-The weights must sum to 1.0 to ensure balanced scoring.
-"""
-
+import math
 from dataclasses import dataclass
 from typing import Self
 
 
-@dataclass
+@dataclass(frozen=True)
 class RetrievalConfig:
-    """
-    Configuration for retrieval quality tuning.
-    
-    Attributes:
-        top_k: Number of results to return (must be > 0)
-        threshold: Minimum similarity score to include (0.0 to 1.0)
-        vector_weight: Weight for vector similarity in hybrid search (0.0 to 1.0)
-        keyword_weight: Weight for keyword matching in hybrid search (0.0 to 1.0)
-    
-    Validation:
-        - top_k must be > 0
-        - threshold must be between 0.0 and 1.0 (inclusive)
-        - vector_weight + keyword_weight must equal 1.0 (within floating point tolerance)
-    
-    Example:
-        config = RetrievalConfig(top_k=5, threshold=0.7, vector_weight=0.7, keyword_weight=0.3)
-    """
+    """Retrieval limit, cosine relevance floor, and hybrid ranking weights."""
+
     top_k: int = 5
-    threshold: float = 0.015
+    threshold: float = 0.30
     vector_weight: float = 0.7
     keyword_weight: float = 0.3
-    
+
     def __post_init__(self) -> None:
-        """Validate constraints after initialization."""
-        # Validate top_k
-        if self.top_k <= 0:
-            raise ValueError(f"top_k must be > 0, got {self.top_k}")
-        
-        # Validate threshold
-        if not (0.0 <= self.threshold <= 1.0):
-            raise ValueError(f"threshold must be between 0.0 and 1.0, got {self.threshold}")
-        
-        # Validate weights sum to 1.0 (with floating point tolerance)
-        weight_sum = self.vector_weight + self.keyword_weight
-        if abs(weight_sum - 1.0) > 1e-6:
-            raise ValueError(
-                f"vector_weight + keyword_weight must equal 1.0, got {weight_sum:.6f}"
-            )
-        
-        # Validate individual weights are in range
-        if not (0.0 <= self.vector_weight <= 1.0):
-            raise ValueError(f"vector_weight must be between 0.0 and 1.0, got {self.vector_weight}")
-        
-        if not (0.0 <= self.keyword_weight <= 1.0):
-            raise ValueError(f"keyword_weight must be between 0.0 and 1.0, got {self.keyword_weight}")
-    
+        if type(self.top_k) is not int or not 1 <= self.top_k <= 10:
+            raise ValueError("top_k must be an integer between 1 and 10")
+        for name in ("threshold", "vector_weight", "keyword_weight"):
+            value = getattr(self, name)
+            if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1:
+                raise ValueError(f"{name} must be finite and between 0 and 1")
+        if abs(self.vector_weight + self.keyword_weight - 1.0) > 1e-6:
+            raise ValueError("vector_weight + keyword_weight must equal 1.0")
+
     @classmethod
     def for_strict_retrieval(cls) -> Self:
-        """
-        Factory method for strict retrieval (high threshold, small top_k).
-        
-        Use case: When you need high-confidence results only.
-        Returns top 3 results with similarity >= 0.02.
-        """
-        return cls(top_k=3, threshold=0.016, vector_weight=0.8, keyword_weight=0.2)
-    
+        """Return up to three high-confidence results."""
+        return cls(top_k=3, threshold=0.50, vector_weight=0.8, keyword_weight=0.2)
+
     @classmethod
     def for_broad_exploration(cls) -> Self:
-        """
-        Factory method for broad exploration (low threshold, large top_k).
-        
-        Use case: When you want to explore many possibilities.
-        Returns top 10 results with similarity >= 0.015.
-        """
-        return cls(top_k=10, threshold=0.005, vector_weight=0.6, keyword_weight=0.4)
-    
+        """Return up to ten results with a broader cosine floor."""
+        return cls(top_k=10, threshold=0.15, vector_weight=0.6, keyword_weight=0.4)
+
     @classmethod
     def for_balanced_retrieval(cls) -> Self:
-        """
-        Factory method for balanced retrieval (default production config).
-        
-        Use case: General-purpose retrieval with balanced precision/recall.
-        Returns top 5 results with RRF score >= 0.015.
-        """
-        return cls(top_k=5, threshold=0.015, vector_weight=0.7, keyword_weight=0.3)
+        """Return up to five balanced results using cosine similarity >= 0.30."""
+        return cls(top_k=5, threshold=0.30, vector_weight=0.7, keyword_weight=0.3)

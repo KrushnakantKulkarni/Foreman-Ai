@@ -1,7 +1,7 @@
 import datetime as demo_datetime
 import json
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from langchain_core.messages import ToolMessage
@@ -12,7 +12,7 @@ from app.api.deps import get_current_user
 from app.api.routes import threads
 from app.checkpointer.postgres_saver import setup_checkpointer
 from app.core.config import settings
-from app.db.models import Agent, Approval, Document, Thread, User
+from app.db.models import Agent, Approval, Document, Thread, UsageLog, User
 from app.llm.gateway import LLMGateway
 from app.llm.models import LLMResponse, ToolCall, Usage
 from app.main import app
@@ -117,6 +117,8 @@ def assert_audit(
 
     path = files.pop()
     evidence = path.read_text(encoding="utf-8")
+    records = [json.loads(line) for line in evidence.splitlines()]
+    assert sum(record.get("event_type") == "ACTION_RECORD" for record in records) == 1
 
     for value in (user_id, thread_id, run_id, tool_name):
         assert str(value) in evidence
@@ -158,16 +160,8 @@ async def test_automatic_rag_execution(
 ):
     # FR-096, FR-097, FR-098, FR-102
 
-    # This injected gateway proposes RAG. Production adapters cannot.
-    from dataclasses import replace
-    from app.tools import registry
-
-    rag_tool = replace(registry.TOOL_REGISTRY["search_knowledge_base"],
-                       proposal_provider="openai", handler=RAGTool.search_documents)
-    monkeypatch.setattr(registry, "TOOL_REGISTRY",
-                        {**registry.TOOL_REGISTRY, rag_tool.name: rag_tool})
-
     vector = [1.0] + [0.0] * 1535
+    document_id = None
 
     async with setup_and_teardown_db() as session:
         owner = User(
@@ -201,12 +195,6 @@ async def test_automatic_rag_execution(
         session.add_all([
             thread,
             Document(
-                user_id=owner.id,
-                filename="owned.txt",
-                content="Owned knowledge",
-                embedding=vector,
-            ),
-            Document(
                 user_id=foreign_user.id,
                 filename="foreign.txt",
                 content="Foreign confidential knowledge",
@@ -236,16 +224,31 @@ async def test_automatic_rag_execution(
             )
         ],
     )
-
-    import asyncio
-
-    async def delayed_chat(*args, **kwargs):
+    async def delayed_proposal(*args, **kwargs):
+        import asyncio
+        from app.db.session import engine as app_engine
+        assert app_engine.sync_engine.pool.checkedout() == 0
         await asyncio.sleep(0.02)
         return gateway.chat.return_value
+    gateway.chat.side_effect = delayed_proposal
 
-    gateway.chat.side_effect = delayed_chat
+    synthesis_gateway = AsyncMock(spec=LLMGateway)
+    async def synthesize(*args, **kwargs):
+        from app.db.session import engine as app_engine
+        assert app_engine.sync_engine.pool.checkedout() == 0
+        return synthesis_gateway.chat.return_value
+    synthesis_gateway.chat.return_value = LLMResponse(
+        content="Owned knowledge supports this answer [S1].", model="mock-model",
+        usage=Usage(prompt_tokens=12, completion_tokens=8, total_tokens=20),
+    )
+    synthesis_gateway.chat.side_effect = synthesize
 
     embedder = AsyncMock(return_value=vector)
+    async def embed_query(query):
+        from app.db.session import engine as app_engine
+        assert app_engine.sync_engine.pool.checkedout() == 0
+        return vector
+    embedder.side_effect = embed_query
 
     def make_rag_tool(api_key):
         return RAGTool(
@@ -254,10 +257,10 @@ async def test_automatic_rag_execution(
         )
 
     monkeypatch.setattr(settings, "openai_api_key", "test-key")
+    monkeypatch.setattr(settings, "llm_provider", "anthropic")
+    monkeypatch.setattr(settings, "anthropic_api_key", "test-anthropic-key")
     monkeypatch.setattr(settings, "llm_model", "mock-model")
-    monkeypatch.setattr(
-        threads, "OpenAIAdapter", lambda **kwargs: gateway
-    )
+    monkeypatch.setattr(threads, "AnthropicAdapter", lambda **kwargs: gateway if kwargs.get("allowed_tools") else synthesis_gateway)
     monkeypatch.setattr(
         threads, "RAGTool", make_rag_tool, raising=False
     )
@@ -265,15 +268,61 @@ async def test_automatic_rag_execution(
     app.dependency_overrides[get_current_user] = lambda: user_id
 
     try:
+        from app.api.routes import documents as document_routes
+        monkeypatch.setattr(document_routes.settings, "openai_api_key", "test-key")
+        async def mock_document_embeddings(texts, **kwargs):
+            return [vector for _ in texts]
+        monkeypatch.setattr(document_routes, "embed_texts", mock_document_embeddings)
+        uploaded = await client.post(
+            "/documents", files={"file": ("owned.txt", b"Owned knowledge", "text/plain")}
+        )
+        assert uploaded.status_code == 201
+        upload_id = uploaded.json()["id"]
+        embedded = await client.post(f"/documents/{upload_id}/embed")
+        assert embedded.status_code == 200 and embedded.json()["status"] == "ready"
+        async with setup_and_teardown_db() as session:
+            document_id = await session.scalar(select(Document.id).where(Document.upload_id == UUID(upload_id)))
         response = await client.post(
             f"/threads/{thread_id}/invoke",
             json={"message": "Search knowledge"},
+            headers={"Idempotency-Key": "rag-replay-key"},
+        )
+        replay = await client.post(
+            f"/threads/{thread_id}/invoke",
+            json={"message": "Search knowledge"},
+            headers={"Idempotency-Key": "rag-replay-key"},
+        )
+        assert replay.status_code == 200 and replay.json() == response.json()
+        gateway.chat.side_effect = None
+        gateway.chat.return_value = LLMResponse(
+            content="A plain follow-up.", model="mock-model",
+            usage=Usage(prompt_tokens=7, completion_tokens=3, total_tokens=10),
+        )
+        followup = await client.post(
+            f"/threads/{thread_id}/invoke", json={"message": "Continue"},
+            headers={"Idempotency-Key": "rag-followup-key"},
         )
     finally:
         app.dependency_overrides.pop(get_current_user, None)
 
     assert response.status_code == 200
     assert response.json()["status"] == "idle"
+    assert response.json()["assistant_response"] == "Owned knowledge supports this answer [S1]."
+    assert followup.status_code == 200
+    assert followup.json()["assistant_response"] == "A plain follow-up."
+    assert "sources" not in followup.json()
+    assert response.json()["sources"] == [{
+        "reference": "[S1]", "chunk_id": str(document_id),
+        "upload_id": upload_id, "filename": "owned.txt", "page_number": None, "chunk_index": 0,
+    }]
+    async with setup_and_teardown_db() as session:
+        usage_rows = (await session.scalars(
+            select(UsageLog).where(UsageLog.user_id == user_id).order_by(UsageLog.created_at)
+        )).all()
+        assert sorted((row.provider, row.model, row.input_tokens, row.output_tokens) for row in usage_rows) == [
+            ("anthropic", "mock-model", 7, 3),
+            ("anthropic", "mock-model", 10, 5), ("anthropic", "mock-model", 12, 8),
+        ]
 
     async with setup_and_teardown_db() as session:
         thread = await session.get(Thread, thread_id)
@@ -291,6 +340,8 @@ async def test_automatic_rag_execution(
         assert approval_count == 0
 
     spans = trace_exporter.get_finished_spans()
+    roots = [span for span in spans if span.name == "foreman.invoke"]
+    generations = [span for span in spans if span.name == "llm.chat"]
     observations = {span.name: span for span in spans}
 
     expected = {
@@ -301,8 +352,8 @@ async def test_automatic_rag_execution(
 
     assert expected.issubset(observations)
 
-    root = observations["foreman.invoke"]
-    generation = observations["llm.chat"]
+    root = roots[0]
+    generation = generations[0]
     tool = observations["search_knowledge_base"]
 
     assert root.parent is None
@@ -317,7 +368,7 @@ async def test_automatic_rag_execution(
         response.headers["X-Request-ID"],
         user_id,
         thread_id,
-        run_id,
+        response.json()["run_id"],
     ):
         assert str(identifier) in root_attributes
 
@@ -364,7 +415,8 @@ async def test_automatic_rag_execution(
         assert snapshot.values["run_id"] == str(run_id)
         assert snapshot.values["iteration_count"] == 1
 
-        message = snapshot.values["messages"][-1]
+        message = next(message for message in reversed(snapshot.values["messages"])
+                       if isinstance(message, ToolMessage) and message.tool_call_id == "rag-call-1")
 
         assert isinstance(message, ToolMessage)
         assert message.tool_call_id == "rag-call-1"
@@ -388,14 +440,15 @@ async def test_automatic_rag_execution(
     finally:
         await cp.close()
 
-    gateway.chat.assert_awaited_once()
+    assert gateway.chat.await_count == 2
+    synthesis_gateway.chat.assert_awaited_once()
     embedder.assert_awaited_once_with("knowledge")
 
     assert_audit(
         audit_mode,
         user_id=user_id,
         thread_id=thread_id,
-        run_id=run_id,
+        run_id=response.json()["run_id"],
         tool_name="search_knowledge_base",
         forbidden=[
             '"knowledge"',
@@ -405,6 +458,156 @@ async def test_automatic_rag_execution(
             "Foreign confidential knowledge",
         ],
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("audit_mode", [True], indirect=True)
+@pytest.mark.parametrize("case", ["provider-failure", "invalid-citation", "sql-failure", "empty"])
+async def test_rag_http_accounts_available_usage_without_replay(
+    client, db_session, monkeypatch, audit_mode, case,
+):
+    from types import SimpleNamespace
+    import httpx
+    from openai import APIError
+    from sqlalchemy import event
+
+    from app.auth.tokens import create_access_token
+    from app.db.models import IdempotencyKey
+    from app.db.session import engine
+    from app.llm import anthropic_adapter, embeddings
+    from tests.unit.test_embeddings import item, reply
+
+    query = "PRIVATE_HTTP_RAG_QUERY_843"
+    content = "PRIVATE_HTTP_DOCUMENT_192"
+    secret = "PRIVATE_HTTP_PROVIDER_ERROR_672"
+    credential = "test-only-private-embedding-key"
+    vector = [0.625] + [0] * 1535
+    user = User(email=f"{uuid4()}@example.test", password_hash="test", is_owner=True)
+    db_session.add(user)
+    await db_session.flush()
+    agent = Agent(user_id=user.id, name="RAG", instructions="Use evidence.",
+                  allowed_tools=["search_knowledge_base"])
+    db_session.add(agent)
+    await db_session.flush()
+    thread = Thread(user_id=user.id, agent_id=agent.id, status="idle")
+    db_session.add_all([thread, Document(
+        user_id=user.id, filename="private.txt", content=content,
+        embedding=None if case == "empty" else vector,
+    )])
+    await db_session.commit()
+    user_id, thread_id = user.id, thread.id
+
+    proposal = SimpleNamespace(type="tool_use", name="search_knowledge_base",
+                               id="rag-failure-call", input={"query": query})
+    invalid_answer = SimpleNamespace(type="text", text="Evidence [S1] and [S_2].")
+    native = AsyncMock(side_effect=[
+        SimpleNamespace(content=[block], model="mock-model", usage=None)
+        for block in (proposal, invalid_answer)
+    ])
+    monkeypatch.setattr(anthropic_adapter, "AsyncAnthropic",
+                        lambda **_: SimpleNamespace(messages=SimpleNamespace(create=native)))
+    async def provide_embedding(**kwargs):
+        assert engine.pool.checkedout() == 0
+        return reply([item(0, vector)], {"prompt_tokens": 11})
+
+    embed = AsyncMock(side_effect=provide_embedding)
+    if case == "provider-failure":
+        embed.side_effect = APIError(
+            secret, httpx.Request("POST", "https://example.invalid"), body=None,
+        )
+    embedding_sdk = SimpleNamespace(
+        embeddings=SimpleNamespace(with_raw_response=SimpleNamespace(create=embed)),
+        close=AsyncMock(),
+    )
+    monkeypatch.setattr(embeddings, "AsyncOpenAI", lambda **_: embedding_sdk)
+    monkeypatch.setattr(settings, "openai_api_key", credential)
+    monkeypatch.setattr(settings, "anthropic_api_key", "test-only-chat-key")
+    monkeypatch.setattr(settings, "llm_provider", "anthropic")
+    monkeypatch.setattr(settings, "llm_model", "mock-model")
+
+    headers = {"Authorization": f"Bearer {create_access_token(user_id)}",
+               "Idempotency-Key": "failed-rag-http"}
+    path = f"/threads/{thread_id}/invoke"
+    payload = {"message": "Search my documents."}
+    def fail_retrieval(conn, cursor, statement, parameters, context, executemany):
+        return ("SELECT 1 / 0", {}) if "FROM documents d" in statement else (statement, parameters)
+
+    if case == "sql-failure":
+        event.listen(engine.sync_engine, "before_cursor_execute", fail_retrieval, retval=True)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+            base_url=str(client.base_url),
+        ) as http:
+            response = await http.post(path, headers=headers, json=payload)
+            assert response.status_code == {
+                "provider-failure": 503, "sql-failure": 503, "invalid-citation": 500, "empty": 200,
+            }[case]
+            if case in {"provider-failure", "sql-failure"}:
+                code = "provider" if case == "provider-failure" else "database"
+                assert response.json()["code"] == f"knowledge_search_{code}_failed"
+            assert secret not in response.text and credential not in response.text
+            replay = await http.post(path, headers=headers, json=payload)
+            if case == "empty":
+                assert response.json()["sources"] == []
+                assert replay.status_code == 200 and replay.json() == response.json()
+            else:
+                assert (replay.status_code, replay.json()["code"]) == (409, "idempotency_failed")
+    finally:
+        if case == "sql-failure":
+            event.remove(engine.sync_engine, "before_cursor_execute", fail_retrieval)
+
+    assert native.await_count == (2 if case == "invalid-citation" else 1)
+    assert [tool["name"] for tool in native.await_args_list[0].kwargs["tools"]] == ["search_knowledge_base"]
+    if case == "invalid-citation":
+        assert "tools" not in native.await_args_list[1].kwargs
+    embed.assert_awaited_once()
+    assert embed.await_args.kwargs["input"] == [query]
+    embedding_sdk.close.assert_awaited_once()
+
+    usage = (await db_session.scalars(select(UsageLog).where(
+        UsageLog.user_id == user_id, UsageLog.provider == "openai",
+    ))).all()
+    if case == "provider-failure":
+        assert usage == []
+    else:
+        from decimal import Decimal
+        entry, = usage
+        assert (entry.agent_id, entry.model, entry.input_tokens, entry.output_tokens, entry.cost_usd) == (
+            agent.id, embeddings.MODEL, 11, 0, Decimal("0.000000"),
+        )
+    await db_session.refresh(thread)
+    record = (await db_session.scalars(select(IdempotencyKey).where(
+        IdempotencyKey.thread_id == thread_id, IdempotencyKey.user_id == user_id,
+    ))).one()
+    if case == "empty":
+        assert (thread.status, thread.execution_outcome) == ("idle", "completed")
+        assert record.status == "completed" and record.response_body == response.json()
+    else:
+        assert (thread.status, thread.execution_outcome, thread.execution_error_code) == (
+            "blocked", "failed", "execution_failed",
+        )
+        assert record.status == "failed" and record.response_body is None
+    assert record.run_id == thread.run_id
+    cp = await setup_checkpointer()
+    try:
+        graph = compile_agent_graph(cp.saver)
+        snapshot = await graph.aget_state({"configurable": {"thread_id": str(thread_id)}})
+        assert snapshot.values["run_id"] == str(thread.run_id)
+        assert snapshot.values["rag_sources"] == []
+    finally:
+        await cp.close()
+
+    assert_audit(
+        audit_mode, user_id=user_id, thread_id=thread_id, run_id=thread.run_id,
+        tool_name="search_knowledge_base",
+        forbidden=[query, content, secret, credential, "test-only-chat-key", "0.625"],
+    )
+    _, directory, before = audit_mode
+    path, = set(directory.glob("*.jsonl")) - before
+    action, = [row for row in map(json.loads, path.read_text(encoding="utf-8").splitlines())
+               if row.get("event_type") == "ACTION_RECORD"]
+    assert (action["output_hash"] is None) == (case in {"provider-failure", "sql-failure"})
 
 
 @pytest.mark.asyncio
@@ -916,6 +1119,37 @@ async def test_audit_handler_failure(audit_mode, caplog):
     for marker in ("PRIVATE_FAILURE_MARKER", "PRIVATE_EMAIL_BODY"):
         assert marker not in evidence
         assert marker not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("audit_mode", [True], indirect=True)
+async def test_audited_rag_failure_keeps_private_markers_out(audit_mode):
+    from app.tools.audit import execute_audited
+    marker = "PRIVATE_RAG_PROVIDER_FAILURE_9A72"
+    handler = AsyncMock(side_effect=RuntimeError(marker))
+    identities = (uuid4(), uuid4(), uuid4())
+    with pytest.raises(RuntimeError, match=marker):
+        await execute_audited(
+            tool_name="search_knowledge_base", handler=handler,
+            arguments={"query": "PRIVATE_RAG_QUERY_81F0"},
+            user_id=identities[0], thread_id=identities[1], run_id=identities[2],
+        )
+    handler.assert_awaited_once()
+    _, directory, before = audit_mode
+    files = set(directory.glob("*.jsonl")) - before
+    assert len(files) == 1
+    evidence = files.pop().read_text(encoding="utf-8")
+    for value in (*identities, marker, "PRIVATE_RAG_QUERY_81F0"):
+        if value in identities:
+            assert str(value) in evidence
+        else:
+            assert value not in evidence
+    assert evidence.count('"event_type":"ACTION_RECORD"') == 1
+    assert_audit(
+        audit_mode, user_id=identities[0], thread_id=identities[1],
+        run_id=identities[2], tool_name="search_knowledge_base",
+        forbidden=[marker, "PRIVATE_RAG_QUERY_81F0"],
+    )
 
 
 @pytest.mark.asyncio

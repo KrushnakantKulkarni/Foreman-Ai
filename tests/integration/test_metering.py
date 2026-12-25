@@ -16,7 +16,7 @@ Total: 8 tests
 import pytest
 import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
-from sqlalchemy import select, delete
+from sqlalchemy import select, delete, event
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.llm.metering import metered_chat
@@ -249,25 +249,108 @@ async def test_05_agent_id_is_optional(
 
 @pytest.mark.asyncio
 async def test_06_db_write_failure_doesnt_crash_response(
+    db_session: AsyncSession,
     test_user: uuid.UUID,
 ):
-    """Return the LLM response despite a metering write failure."""
-    mock_gateway = MockAdapter(response=make_response(content="Success"))
-    mock_session = MagicMock(spec=AsyncSession)
-    mock_session.begin_nested.return_value = MagicMock()
-    mock_session.add.side_effect = Exception("DB connection lost")
-    
-    response = await metered_chat(
-        gateway=mock_gateway,
-        request=make_request(),
-        session=mock_session,
-        user_id=test_user,
-        provider="openai",
+    original = make_response(content="Success")
+    gateway = AsyncMock()
+    gateway.chat.return_value = original
+    request = make_request()
+    caller_transaction = db_session.get_transaction()
+    pending = User(email="unrelated@example.test", password_hash="test")
+    db_session.add(pending)
+    attempted = []
+
+    def fail_insert(mapper, connection, row):
+        attempted.append((row.user_id, row.provider, row.model,
+                          row.input_tokens, row.output_tokens, row.cost_usd))
+        # PostgreSQL rejects the overlength provider during the independent flush.
+        row.provider = "x" * 51
+
+    event.listen(UsageLog, "before_insert", fail_insert)
+    try:
+        response = await metered_chat(gateway, request, db_session, test_user, "openai")
+    finally:
+        event.remove(UsageLog, "before_insert", fail_insert)
+
+    assert response is original
+    gateway.chat.assert_awaited_once_with(request)
+    assert attempted == [(test_user, "openai", "gpt-4", 100, 50, 0.006)]
+    assert db_session.get_transaction() is caller_transaction
+    assert list(db_session.new) == [pending]
+    assert (await db_session.scalars(select(UsageLog))).all() == []
+    assert await db_session.scalar(select(User.id).where(User.email == pending.email)) == pending.id
+    await db_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_usage_survives_caller_rollback(db_session, test_user):
+    pending = User(email="rolled-back@example.test", password_hash="test")
+    db_session.add(pending)
+    await db_session.flush()
+    pending_id = pending.id
+    gateway = MockAdapter(response=make_response())
+    await metered_chat(gateway, make_request(), db_session, test_user, "openai")
+    await db_session.rollback()
+
+    assert await db_session.get(User, pending_id) is None
+    assert (await db_session.scalars(select(UsageLog))).one().user_id == test_user
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tokens, estimated_cost", [(1000, "0.000020"), (100000, "0.002000")])
+async def test_embedding_accounting_and_pricing(db_session, test_user, tokens, estimated_cost):
+    from decimal import Decimal
+    from app.llm.embeddings import BatchUsage
+    from app.llm.metering import record_embedding_usage
+
+    await record_embedding_usage([
+        BatchUsage(tokens - 1, tokens - 1), BatchUsage(None, 1),
+        BatchUsage(7, 8), BatchUsage(True, -1), BatchUsage("bad", None),
+    ], user_id=test_user)
+    row = (await db_session.scalars(select(UsageLog))).one()
+    assert (row.user_id, row.agent_id, row.provider, row.model, row.input_tokens,
+            row.output_tokens, row.cost_usd) == (
+        test_user, None, "openai", "text-embedding-3-small", tokens, 0, Decimal(estimated_cost),
     )
-    
-    # Response should still be returned despite DB failure
-    mock_session.add.assert_called_once()
-    assert response.content == "Success"
+
+
+@pytest.mark.asyncio
+async def test_embedding_accounting_skips_unreliable_and_unstorable_counts(db_session, test_user):
+    from app.llm.embeddings import BatchUsage
+    from app.llm.metering import record_embedding_usage
+
+    for evidence in ([], [BatchUsage(1, 2), BatchUsage(False, -1)], [BatchUsage(2**31, None)]):
+        assert await record_embedding_usage(evidence, user_id=test_user)
+    assert (await db_session.scalars(select(UsageLog))).all() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_metering_timeout_awaits_cleanup(db_session, test_user, monkeypatch, close_fails):
+    import asyncio
+    from app.llm import metering
+    from app.llm.embeddings import BatchUsage
+
+    usage_session = MagicMock()
+
+    async def commit():
+        await asyncio.Event().wait()
+
+    async def close():
+        await asyncio.sleep(0)
+        if close_fails:
+            raise OSError("private cleanup failure")
+
+    usage_session.commit = AsyncMock(side_effect=commit)
+    usage_session.close = AsyncMock(side_effect=close)
+    monkeypatch.setattr(metering, "AsyncSessionLocal", lambda: usage_session)
+    monkeypatch.setattr(metering, "WRITE_TIMEOUT", 0.01)
+    assert await metering.record_embedding_usage(
+        [BatchUsage(1, 1)], user_id=test_user,
+    ) is (not close_fails)
+    usage_session.commit.assert_awaited_once()
+    usage_session.close.assert_awaited_once()
 
 
 # ─────────────────────────────────────────────────────────────
@@ -361,28 +444,6 @@ async def test_08_works_with_router_mocked(
     assert log.output_tokens == 100
 
 @pytest.mark.asyncio
-async def test_09_insert_failure_preserves_session(
-    db_session: AsyncSession,
-    test_user: uuid.UUID,
-):
-    gateway = MockAdapter(
-        response=make_response(content="Success")
-    )
-
-    response = await metered_chat(
-        gateway=gateway,
-        request=make_request(),
-        session=db_session,
-        user_id=test_user,
-        provider="x" * 51,
-    )
-
-    assert response.content == "Success"
-
-    await db_session.commit()
-
-    result = await db_session.execute(select(UsageLog))
-    assert result.scalars().all() == []@pytest.mark.asyncio
 async def test_09_insert_failure_preserves_session(
     db_session: AsyncSession,
     test_user: uuid.UUID,

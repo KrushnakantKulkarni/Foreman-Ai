@@ -21,6 +21,12 @@ def test_registered_tool_lookup():
     assert tool.sensitive is False
 
 
+def test_anthropic_rag_capability_uses_runtime_handler():
+    from app.tools.registry import supports_tools
+    assert supports_tools("anthropic", ["search_knowledge_base"])
+    assert not supports_tools("openai", ["search_knowledge_base"])
+
+
 def test_unknown_tool_refused():
     with pytest.raises(ToolExecutionError, match="Unknown tool"):
         get_tool("unknown_tool")

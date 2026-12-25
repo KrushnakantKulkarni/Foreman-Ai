@@ -77,6 +77,48 @@ async def test_additive_migration_upgrade_downgrade_preserves_legacy_rows(db_ses
     await db_session.commit()
 
 
+async def test_b006a_upgrade_preserves_b005_uploads_and_vectors(db_session):
+    migration = runpy.run_path("alembic/versions/b006a_embedding_lifecycle.py")
+    assert migration["down_revision"] == "b005a_document_uploads"
+    user = await _make_user(db_session)
+    upload = await repo.create_upload_with_chunks(
+        db_session, user_id=user, filename="existing.txt", content_type="text/plain", size_bytes=8,
+        chunks=[{"chunk_index": 0, "content": "existing"}],
+    )
+    db_session.add_all([
+        Document(user_id=user, filename="legacy.txt", content="embedded", chunk_index=0,
+                 embedding=[(i - 768) / 997 for i in range(1536)]),
+        Document(user_id=user, filename="legacy.txt", content="unembedded", chunk_index=1),
+    ])
+    await db_session.flush()
+    connection = await db_session.connection()
+
+    def apply(sync_conn, operation):
+        with Operations.context(MigrationContext.configure(sync_conn)):
+            migration[operation]()
+
+    async def snapshot():
+        documents = (await connection.execute(text(
+            "SELECT id, user_id, filename, content, chunk_index, created_at, upload_id, page_number, "
+            "vector_send(embedding) FROM documents ORDER BY id"
+        ))).all()
+        uploads = (await connection.execute(text(
+            "SELECT id, user_id, filename, content_type, size_bytes, status, created_at, updated_at "
+            "FROM document_uploads ORDER BY id"
+        ))).all()
+        return documents, uploads
+
+    await connection.run_sync(apply, "downgrade")
+    before = await snapshot()
+    assert sorted(len(row[-1]) if row[-1] is not None else 0 for row in before[0]) == [0, 0, 6148]
+    await connection.run_sync(apply, "upgrade")
+    assert await snapshot() == before
+    assert (await connection.execute(text(
+        "SELECT status, embedding_run_id, embedding_model FROM document_uploads WHERE id = :id"
+    ), {"id": upload.id})).one() == ("parsed", None, None)
+    await db_session.commit()
+
+
 async def test_cross_tenant_parent_rejected_duplicate_filenames_and_cascade(setup_and_teardown_db):
     async with setup_and_teardown_db() as s:
         user_a = await _make_user(s)

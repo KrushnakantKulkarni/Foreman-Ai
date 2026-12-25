@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import AsyncExitStack
 from datetime import datetime, timezone
 from typing import Annotated
 from uuid import UUID, uuid4
@@ -7,6 +8,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.agents.execution import invoke_thread, require_supported_tools
 from app.agents.graph import compile_agent_graph
@@ -19,13 +21,15 @@ from app.core.idempotency import find_replay
 from app.core.rate_limiter import enforce_rate_limit, invoke_concurrency
 from app.core.observability import observe, execution_metadata
 from app.db.repository import AgentRepository, ApprovalRepository, ThreadRepository
-from app.db.session import get_session
-from app.llm.metering import metered_chat
+from app.db.session import get_session, AsyncSessionLocal
+from app.documents.ingestion import wait_for_cleanup
+from app.llm.metering import metered_chat, record_embedding_usage
 from app.llm.openai_adapter import OpenAIAdapter
 from app.llm.anthropic_adapter import AnthropicAdapter
 from app.tools.rag_tool import RAGTool
 from app.tools.audit import execute_audited
 from app.tools.registry import ToolExecutor
+from app.llm.embeddings import EmbeddingError, EmbeddingTimeout
 
 
 router = APIRouter(prefix="/threads", tags=["threads"])
@@ -416,7 +420,14 @@ async def invoke(
 
     await session.rollback()
 
-    async with invoke_concurrency(current_user):
+    query_usage = []
+    retrieval_closed = False
+
+    async def account_query(agent_id):
+        if retrieval_closed:
+            await record_embedding_usage(query_usage, user_id=current_user, agent_id=agent_id)
+
+    async with AsyncExitStack() as accounting, invoke_concurrency(current_user):
         checkpointer = get_checkpointer()
 
         try:
@@ -498,17 +509,36 @@ async def invoke(
 
             run_id = uuid4()
             metering_agent_id = locked_thread.agent_id
+            accounting.push_async_callback(account_query, metering_agent_id)
 
             async def search_handler(query: str):
-                rag = RAGTool(api_key=settings.openai_api_key)
+                nonlocal retrieval_closed
+                retrieval_session = AsyncSessionLocal()
 
-                chunks = await rag.search_documents(
-                    query=query,
-                    user_id=current_user,
-                    session=session,
-                )
+                async def close_retrieval():
+                    nonlocal retrieval_closed
+                    await retrieval_session.close()
+                    retrieval_closed = True
 
-                return jsonable_encoder(chunks)
+                try:
+                    rag = RAGTool(api_key=settings.openai_api_key)
+                    try:
+                        chunks = await rag.search_documents(
+                            query=query, user_id=current_user,
+                            session=retrieval_session, limit=5, usage=query_usage,
+                        )
+                        bounded = [chunk.__dict__ | {"content": chunk.content[:1000]} for chunk in chunks]
+                        return jsonable_encoder(bounded)
+                    finally:
+                        await wait_for_cleanup(asyncio.create_task(close_retrieval()))
+                except EmbeddingTimeout:
+                    raise HTTPException(504, detail={"code": "knowledge_search_timeout"}) from None
+                except EmbeddingError:
+                    raise HTTPException(503, detail={"code": "knowledge_search_provider_failed"}) from None
+                except SQLAlchemyError:
+                    raise HTTPException(503, detail={"code": "knowledge_search_database_failed"}) from None
+                except Exception:
+                    raise HTTPException(503, detail={"code": "knowledge_search_failed"}) from None
 
             async def knowledge_search(query: str):
                 return await execute_audited(
@@ -540,6 +570,19 @@ async def invoke(
                             provider=settings.llm_provider,
                         )
 
+                synthesis_gateway = None
+                if "search_knowledge_base" in allowed_tools:
+                    synthesis_adapter = AnthropicAdapter(api_key=api_key, allowed_tools=frozenset())
+
+                    class MeteredSynthesisGateway:
+                        async def chat(self, request):
+                            return await metered_chat(
+                                gateway=synthesis_adapter, request=request, session=None,
+                                user_id=current_user, agent_id=metering_agent_id,
+                                provider="anthropic",
+                            )
+                    synthesis_gateway = MeteredSynthesisGateway()
+
                 return compile_agent_graph(
                     checkpointer.saver,
                     gateway=MeteredGateway(),
@@ -552,6 +595,7 @@ async def invoke(
                             else None
                         ),
                     ),
+                    synthesis_gateway=synthesis_gateway,
                 )
 
             with observe(

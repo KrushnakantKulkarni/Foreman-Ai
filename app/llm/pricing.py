@@ -12,6 +12,7 @@ PRICING_TABLE: dict[tuple[str, str], tuple[float, float]] = {
     ("openai", "gpt-4"): (0.03, 0.06),
     ("openai", "gpt-4-turbo"): (0.01, 0.03),
     ("openai", "gpt-3.5-turbo"): (0.0005, 0.0015),
+    ("openai", "text-embedding-3-small"): (0.00002, 0.0),
     # Anthropic
     ("anthropic", "claude-3-opus"): (0.015, 0.075),
     ("anthropic", "claude-3-sonnet"): (0.003, 0.015),
@@ -64,4 +65,5 @@ def calculate_cost(
     input_cost = (input_tokens / 1000.0) * input_rate
     output_cost = (output_tokens / 1000.0) * output_rate
     
+    # Small embedding requests can round to zero at the usage table's precision.
     return round(input_cost + output_cost, 6)

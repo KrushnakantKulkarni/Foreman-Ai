@@ -1,21 +1,32 @@
 import asyncio
+import logging
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from threading import BoundedSemaphore
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.deps import get_current_user
+from app.core.config import settings
 from app.core.demo_access import require_demo_access
+from app.core.rate_limiter import enforce_rate_limit
 from app.db.models import DocumentUpload
 from app.db.repository import DocumentRepository
 from app.db.session import AsyncSessionLocal
 from app.documents.ingestion import PreparedUpload, SpoolCleanupUnconfirmed, prepare_upload, wait_for_cleanup
+from app.llm.embeddings import (
+    MODEL, OPERATION_TIMEOUT, EmbeddingCleanupUnconfirmed, EmbeddingError, EmbeddingTimeout, embed_texts,
+)
 from app.models.document import DocumentMetadata
+from app.llm.metering import record_embedding_usage
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
 repository = DocumentRepository()
 upload_slots = BoundedSemaphore(2)
+embedding_slots = BoundedSemaphore(2)
+EMBEDDING_FAILURE_TIMEOUT = 10
 
 
 def _metadata(upload: DocumentUpload, chunk_count: int) -> DocumentMetadata:
@@ -33,6 +44,152 @@ def _metadata(upload: DocumentUpload, chunk_count: int) -> DocumentMetadata:
 
 def _not_found() -> HTTPException:
     return HTTPException(404, detail={"code": "document_not_found"})
+
+
+def _embedding_conflict() -> HTTPException:
+    return HTTPException(409, detail={"code": "embedding_conflict"})
+
+
+async def _lock_upload(session, user_id: UUID, id: UUID) -> DocumentUpload | None:
+    await session.connection(execution_options={"isolation_level": "READ COMMITTED"})
+    await repository.lock_user(session, user_id=user_id)
+    return await repository.get_upload_by_id(session, id=id, user_id=user_id, lock=True)
+
+
+class _EmbeddingCommitUnconfirmed(Exception):
+    pass
+
+
+@asynccontextmanager
+async def _embedding_transaction(deadline: float):
+    session = AsyncSessionLocal()
+    try:
+        async with asyncio.timeout_at(deadline):
+            if asyncio.get_running_loop().time() >= deadline:
+                raise TimeoutError
+            yield session
+            if asyncio.get_running_loop().time() >= deadline:
+                raise TimeoutError
+            try:
+                await session.commit()
+            except (Exception, asyncio.CancelledError):
+                raise _EmbeddingCommitUnconfirmed from None
+    finally:
+        # The operation timer must not interrupt rollback or connection return.
+        try:
+            await session.close()
+        except (Exception, asyncio.CancelledError):
+            raise EmbeddingCleanupUnconfirmed from None
+
+
+async def _fail_embedding(user_id: UUID, id: UUID, run_id: UUID) -> None:
+    deadline = asyncio.get_running_loop().time() + EMBEDDING_FAILURE_TIMEOUT
+    async with _embedding_transaction(deadline) as session:
+        upload = await _lock_upload(session, user_id, id)
+        if upload is not None and upload.status == "processing" and upload.embedding_run_id == run_id:
+            upload.status = "failed"
+
+
+async def _finish_embedding(user_id, id, run_id, chunks, vectors, cancelled, deadline):
+    async with _embedding_transaction(deadline) as session:
+        upload = await _lock_upload(session, user_id, id)
+        await require_demo_access(session, user_id)
+        if upload is None or upload.status != "processing" or upload.embedding_run_id != run_id:
+            raise _embedding_conflict()
+        if await repository.embedding_chunks(session, upload, lock=True) != chunks:
+            raise _embedding_conflict()
+        await repository.store_embeddings(session, upload, chunks, vectors)
+        upload.embedding_model = MODEL
+        upload.status = "ready"
+        await session.flush()
+        metadata = _metadata(upload, len(chunks))
+        if cancelled.is_set():
+            raise asyncio.CancelledError
+        return metadata
+
+
+@router.post("/{id}/embed")
+async def embed_document(id: UUID, user_id: UUID = Depends(get_current_user)) -> DocumentMetadata:
+    cancelled = asyncio.Event()
+    deadline = asyncio.get_running_loop().time() + OPERATION_TIMEOUT
+
+    async def run():
+        release_slot = False
+        usage = []
+        run_id = uuid4()
+        try:
+            async with _embedding_transaction(deadline) as session:
+                upload = await _lock_upload(session, user_id, id)
+                await require_demo_access(session, user_id)
+                if upload is None:
+                    raise _not_found()
+                if upload.status == "ready":
+                    row = await repository.get_upload_with_chunk_count(session, id=id, user_id=user_id)
+                    return _metadata(*row)
+                if upload.status not in {"parsed", "failed"} or await repository.has_processing_upload(session, user_id):
+                    raise _embedding_conflict()
+                api_key = settings.openai_api_key
+                if not api_key or not api_key.strip():
+                    raise HTTPException(503, detail={"code": "embedding_provider_unavailable"})
+                if not embedding_slots.acquire(blocking=False):
+                    raise HTTPException(429, detail={"code": "embedding_capacity_exceeded"})
+                release_slot = True
+                chunks = await repository.embedding_chunks(session, upload)
+                if not 0 < len(chunks) <= 1000:
+                    raise _embedding_conflict()
+                if cancelled.is_set():
+                    raise asyncio.CancelledError
+                await enforce_rate_limit("document-embed", str(user_id), limit=2)
+                if cancelled.is_set():
+                    raise asyncio.CancelledError
+                upload.status = "processing"
+                upload.embedding_run_id = run_id
+                await session.flush()
+                if cancelled.is_set():
+                    raise asyncio.CancelledError
+
+            try:
+                vectors = await embed_texts(
+                    [chunk.content for chunk in chunks], api_key=api_key, usage=usage, cancelled=cancelled,
+                    deadline=deadline,
+                )
+                if cancelled.is_set():
+                    raise asyncio.CancelledError
+                return await _finish_embedding(user_id, id, run_id, chunks, vectors, cancelled, deadline)
+            except (EmbeddingCleanupUnconfirmed, _EmbeddingCommitUnconfirmed):
+                raise
+            except (Exception, asyncio.CancelledError) as exc:
+                try:
+                    await _fail_embedding(user_id, id, run_id)
+                except EmbeddingCleanupUnconfirmed:
+                    raise
+                except Exception:
+                    logging.getLogger(__name__).error("Embedding failure state unconfirmed")
+                    raise HTTPException(503, detail={"code": "embedding_state_unavailable"}) from None
+                if isinstance(exc, (HTTPException, asyncio.CancelledError)):
+                    raise
+                if isinstance(exc, (EmbeddingTimeout, TimeoutError)):
+                    raise
+                if isinstance(exc, EmbeddingError):
+                    raise HTTPException(503, detail={"code": "embedding_provider_unavailable"}) from None
+                raise HTTPException(503, detail={"code": "embedding_state_unavailable"}) from None
+        except (EmbeddingTimeout, TimeoutError):
+            raise HTTPException(504, detail={"code": "embedding_timeout"}) from None
+        except EmbeddingCleanupUnconfirmed:
+            release_slot = False
+            logging.getLogger(__name__).error("Embedding cleanup unconfirmed")
+            raise HTTPException(503, detail={"code": "embedding_cleanup_unconfirmed"}) from None
+        except _EmbeddingCommitUnconfirmed:
+            logging.getLogger(__name__).error("Embedding commit outcome unconfirmed")
+            raise HTTPException(503, detail={"code": "embedding_state_unavailable"}) from None
+        except SQLAlchemyError:
+            raise HTTPException(503, detail={"code": "embedding_state_unavailable"}) from None
+        finally:
+            accounting_closed = await record_embedding_usage(usage, user_id=user_id)
+            if release_slot and accounting_closed:
+                embedding_slots.release()
+
+    return await wait_for_cleanup(asyncio.create_task(run()), cancelled.set)
 
 
 async def _persist(user_id: UUID, prepared: PreparedUpload, cancelled: asyncio.Event) -> DocumentMetadata:
@@ -104,9 +261,13 @@ async def get_document(id: UUID, user_id: UUID = Depends(get_current_user)) -> D
 
 @router.delete("/{id}", status_code=204)
 async def delete_document(id: UUID, user_id: UUID = Depends(get_current_user)) -> Response:
-    async with AsyncSessionLocal.begin() as session:
-        await repository.lock_user(session, user_id=user_id)
+    async with AsyncSessionLocal() as session, session.begin():
+        upload = await _lock_upload(session, user_id, id)
         await require_demo_access(session, user_id)
+        if upload is None:
+            raise _not_found()
+        if upload.status == "processing":
+            raise _embedding_conflict()
         if not await repository.delete_upload(session, id=id, user_id=user_id):
             raise _not_found()
     return Response(status_code=204)

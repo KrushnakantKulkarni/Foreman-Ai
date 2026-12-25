@@ -94,8 +94,9 @@ class AnthropicAdapter:
             "max_tokens": request.max_tokens,
         }
         
+        advertised = []
         if "send_email" in self._allowed_tools:
-            params["tools"] = [
+            advertised.append(
                 {
                     "name": "send_email",
                     "description": (
@@ -113,7 +114,22 @@ class AnthropicAdapter:
                         "additionalProperties": False,
                     },
                 }
-            ]
+            )
+        if "search_knowledge_base" in self._allowed_tools:
+            advertised.append({
+                "name": "search_knowledge_base",
+                "description": "Search the user's authorized knowledge base.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"query": {
+                        "type": "string", "minLength": 1, "maxLength": 1000,
+                    }},
+                    "required": ["query"],
+                    "additionalProperties": False,
+                },
+            })
+        if advertised:
+            params["tools"] = advertised
 
         # Add system message if present
         if system_message is not None:
@@ -138,10 +154,7 @@ class AnthropicAdapter:
 
         for block in response.content or []:
             if getattr(block, "type", None) == "tool_use":
-                if (
-                    block.name != "send_email"
-                    or block.name not in self._allowed_tools
-                ):
+                if block.name not in {"send_email", "search_knowledge_base"} or block.name not in self._allowed_tools:
                     raise LLMError("Unexpected tool proposal")
 
                 call_id = getattr(block, "id", None)
@@ -157,14 +170,21 @@ class AnthropicAdapter:
 
                 arguments = block.input
 
-                if (
-                    not isinstance(arguments, dict)
-                    or set(arguments) != {"to", "subject", "body"}
-                    or not all(
-                        isinstance(value, str) and value.strip()
-                        for value in arguments.values()
+                valid_email = (
+                    block.name != "send_email" or (
+                        isinstance(arguments, dict)
+                        and set(arguments) == {"to", "subject", "body"}
+                        and all(isinstance(value, str) and value.strip() for value in arguments.values())
                     )
-                ):
+                )
+                valid_rag = (
+                    block.name != "search_knowledge_base" or (
+                        isinstance(arguments, dict) and set(arguments) == {"query"}
+                        and isinstance(arguments["query"], str)
+                        and bool(arguments["query"].strip()) and len(arguments["query"]) <= 1000
+                    )
+                )
+                if not valid_email or not valid_rag:
                     raise LLMError("Invalid tool arguments")
 
                 tool_calls.append(
@@ -174,9 +194,12 @@ class AnthropicAdapter:
                         arguments=arguments,
                     )
                 )
-
             elif isinstance(getattr(block, "text", None), str):
                 text_blocks.append(block.text)
+
+        rag_count = sum(call.name == "search_knowledge_base" for call in tool_calls)
+        if rag_count > 1 or (rag_count and any(call.name != "search_knowledge_base" for call in tool_calls)):
+            raise LLMError("Invalid knowledge-base proposal batch")
 
         content = "\n".join(text_blocks)
         

@@ -23,7 +23,9 @@ TOOL_REGISTRY: Mapping[str, ToolDefinition] = MappingProxyType({
     "code_interpreter": ToolDefinition(
         "code_interpreter", sensitive=True
     ),
-    "search_knowledge_base": ToolDefinition("search_knowledge_base"),
+    "search_knowledge_base": ToolDefinition(
+        "search_knowledge_base", proposal_provider="anthropic"
+    ),
     "send_email": ToolDefinition(
         "send_email",
         sensitive=True,
@@ -36,7 +38,10 @@ TOOL_REGISTRY: Mapping[str, ToolDefinition] = MappingProxyType({
 def supports_tools(provider: str, names: Iterable[str]) -> bool:
     return all(
         name in TOOL_REGISTRY and TOOL_REGISTRY[name].proposal_provider == provider
-        and TOOL_REGISTRY[name].handler is not None
+        and (
+            TOOL_REGISTRY[name].handler is not None
+            or name == "search_knowledge_base"
+        )
         for name in names
     )
 
@@ -77,6 +82,7 @@ class ToolExecutor:
                 set(arguments) != {"query"}
                 or not isinstance(arguments["query"], str)
                 or not arguments["query"].strip()
+                or len(arguments["query"]) > 1000
             ):
                 raise ToolExecutionError("Invalid search arguments")
 

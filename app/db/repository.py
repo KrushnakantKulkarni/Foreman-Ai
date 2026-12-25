@@ -1,6 +1,6 @@
 from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update, delete, func
+from sqlalchemy import bindparam, select, update, delete, func
 from app.db.models import Agent, Approval, Document, DocumentUpload, Thread, ToolCall, User
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -788,12 +788,37 @@ class DocumentRepository:
         *,
         id: uuid.UUID,
         user_id: uuid.UUID,
+        lock: bool = False,
     ) -> DocumentUpload | None:
-        return await session.scalar(
-            select(DocumentUpload).where(
-                DocumentUpload.id == id,
-                DocumentUpload.user_id == user_id,
-            )
+        query = select(DocumentUpload).where(
+            DocumentUpload.id == id, DocumentUpload.user_id == user_id,
+        )
+        return await session.scalar(query.with_for_update() if lock else query)
+
+    async def has_processing_upload(self, session: AsyncSession, user_id: uuid.UUID) -> bool:
+        query = select(DocumentUpload.id).where(
+            DocumentUpload.user_id == user_id, DocumentUpload.status == "processing",
+        )
+        return await session.scalar(query.limit(1)) is not None
+
+    async def embedding_chunks(self, session: AsyncSession, upload: DocumentUpload, *, lock=False):
+        query = (
+            select(Document.id, Document.chunk_index, Document.content)
+            .where(Document.user_id == upload.user_id, Document.upload_id == upload.id)
+            .order_by(Document.chunk_index)
+            .limit(1001)
+        )
+        return (await session.execute(query.with_for_update() if lock else query)).all()
+
+    async def store_embeddings(self, session: AsyncSession, upload: DocumentUpload, chunks, vectors):
+        table = Document.__table__
+        await session.execute(
+            table.update().where(
+                table.c.user_id == upload.user_id,
+                table.c.upload_id == upload.id,
+                table.c.id == bindparam("chunk_id"),
+            ),
+            [{"chunk_id": chunk.id, "embedding": vector} for chunk, vector in zip(chunks, vectors, strict=True)],
         )
 
     def _uploads_with_chunk_count(self, user_id: uuid.UUID):
@@ -856,6 +881,7 @@ class DocumentRepository:
             .where(
                 DocumentUpload.id == id,
                 DocumentUpload.user_id == user_id,
+                DocumentUpload.status != "processing",
             )
             .returning(DocumentUpload.id)
         )

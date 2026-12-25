@@ -82,7 +82,6 @@ async def test_allowed_email_schema(mock_client):
     [
         frozenset(),
         frozenset({"web_search"}),
-        frozenset({"search_knowledge_base"}),
         frozenset({"calculator", "code_interpreter"}),
     ],
 )
@@ -102,6 +101,39 @@ async def test_unavailable_tools_not_advertised(
 
     kwargs = mock_client.messages.create.call_args.kwargs
     assert not kwargs.get("tools")
+
+
+@pytest.mark.asyncio
+async def test_authorized_rag_schema_and_proposal(mock_client):
+    from app.llm.anthropic_adapter import LLMError
+    mock_client.messages.create.return_value = make_response(
+        tool_block("search_knowledge_base", {"query": "accounting"})
+    )
+    adapter = AnthropicAdapter(api_key="test-key", allowed_tools=frozenset({"search_knowledge_base"}))
+    result = await adapter.chat(make_request())
+    schema = mock_client.messages.create.call_args.kwargs["tools"][0]["input_schema"]
+    assert schema == {"type": "object", "properties": {"query": {"type": "string", "minLength": 1, "maxLength": 1000}}, "required": ["query"], "additionalProperties": False}
+    assert result.tool_calls[0].arguments == {"query": "accounting"}
+    mock_client.messages.create.return_value = make_response(tool_block("search_knowledge_base", {"query": "x", "user_id": "foreign"}))
+    with pytest.raises(LLMError, match="Invalid tool arguments"):
+        await adapter.chat(make_request())
+
+
+@pytest.mark.asyncio
+async def test_multiple_or_mixed_rag_proposals_rejected(mock_client):
+    from app.llm.anthropic_adapter import LLMError
+    rag1 = tool_block("search_knowledge_base", {"query": "one"})
+    rag2 = tool_block("search_knowledge_base", {"query": "two"})
+    rag2.id = "toolu_test_002"
+    adapter = AnthropicAdapter(api_key="test-key", allowed_tools=frozenset({"search_knowledge_base", "send_email"}))
+    mock_client.messages.create.return_value = make_response(rag1, rag2)
+    with pytest.raises(LLMError, match="knowledge-base proposal batch"):
+        await adapter.chat(make_request())
+    email = tool_block()
+    email.id = "toolu_test_003"
+    mock_client.messages.create.return_value = make_response(rag1, email)
+    with pytest.raises(LLMError, match="knowledge-base proposal batch"):
+        await adapter.chat(make_request())
 
 
 @pytest.mark.asyncio
@@ -170,8 +202,9 @@ async def test_text_only_response(mock_client):
     "name,allowed_tools",
     [
         ("send_email", frozenset()),
+        ("search_knowledge_base", frozenset()),
+        ("search_knowledge_base", frozenset({"send_email"})),
         ("unknown_tool", frozenset({"send_email"})),
-        ("search_knowledge_base", frozenset({"search_knowledge_base"})),
         ("code_interpreter", frozenset({"code_interpreter"})),
     ],
 )
@@ -181,7 +214,7 @@ async def test_unauthorized_tool_proposals(
     from app.llm.anthropic_adapter import LLMError
 
     mock_client.messages.create.return_value = make_response(
-        tool_block(name=name)
+        tool_block(name=name, arguments={"query": "valid query"} if name == "search_knowledge_base" else None)
     )
 
     adapter = AnthropicAdapter(
@@ -190,6 +223,27 @@ async def test_unauthorized_tool_proposals(
     )
 
     with pytest.raises(LLMError, match="Unexpected tool proposal"):
+        await adapter.chat(make_request())
+    assert all(tool["name"] != "search_knowledge_base"
+               for tool in mock_client.messages.create.call_args.kwargs.get("tools", []))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arguments", [
+    {}, {"query": " "}, {"query": 42}, {"query": "x" * 1001},
+    {"query": "valid", "user_id": "foreign"},
+    {"query": "valid", "upload_id": "foreign"},
+    {"query": "valid", "provider": "other"},
+    {"query": "valid", "permissions": ["send_email"]},
+])
+async def test_invalid_rag_arguments(mock_client, arguments):
+    from app.llm.models import LLMError
+
+    mock_client.messages.create.return_value = make_response(
+        tool_block("search_knowledge_base", arguments)
+    )
+    adapter = AnthropicAdapter(api_key="test-key", allowed_tools=frozenset({"search_knowledge_base"}))
+    with pytest.raises(LLMError, match="Invalid tool arguments"):
         await adapter.chat(make_request())
 
 
