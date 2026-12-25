@@ -1,49 +1,53 @@
 from datetime import datetime
+from typing import Annotated
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 
-from app.tools.registry import TOOL_REGISTRY
+from app.core.config import settings
+from app.tools.registry import supports_tools
 
 
-ALLOWED_TOOLS = frozenset(TOOL_REGISTRY)
+class AgentConfiguration(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("name", "instructions", "allowed_tools", mode="before", check_fields=False)
+    @classmethod
+    def reject_null(cls, value):
+        if value is None:
+            raise ValueError("Configuration fields cannot be null")
+        return value
+
+    @field_validator("name", "instructions", check_fields=False)
+    @classmethod
+    def validate_text(cls, value: str) -> str:
+        if not value.strip() or "\x00" in value:
+            raise ValueError("Invalid configuration text")
+        return value
+
+    @field_validator("allowed_tools", check_fields=False)
+    @classmethod
+    def validate_tools(cls, value: list[str]) -> list[str]:
+        if not supports_tools(settings.llm_provider, value):
+            raise ValueError("Unsupported tool selection")
+        return value
 
 
-def _validate_allowed_tools(
-    value: list[str] | None,
-) -> list[str] | None:
-    if value is None:
-        return None
-
-    unknown_tools = sorted(set(value) - ALLOWED_TOOLS)
-    if unknown_tools:
-        raise ValueError(
-            f"Unknown tool(s): {', '.join(unknown_tools)}. "
-            f"Allowed tools are: {', '.join(sorted(ALLOWED_TOOLS))}"
-        )
-
-    return value
+Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
+Instructions = Annotated[str, StringConstraints(min_length=1, max_length=10000)]
 
 
-class AgentCreate(BaseModel):
-    name: str
-    instructions: str
+class AgentCreate(AgentConfiguration):
+    name: Name
+    instructions: Instructions
     allowed_tools: list[str] = Field(default_factory=list)
 
-    _validate_tools = field_validator("allowed_tools")(
-        _validate_allowed_tools
-    )
 
-
-class AgentUpdate(BaseModel):
-    name: str | None = None
-    instructions: str | None = None
+class AgentUpdate(AgentConfiguration):
+    name: Name | None = None
+    instructions: Instructions | None = None
     allowed_tools: list[str] | None = None
-
-    _validate_tools = field_validator("allowed_tools")(
-        _validate_allowed_tools
-    )
 
 
 class AgentResponse(BaseModel):

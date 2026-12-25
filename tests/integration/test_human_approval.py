@@ -25,7 +25,10 @@ approval_repo = ApprovalRepository()
 
 
 @pytest_asyncio.fixture
-async def owned_thread(setup_and_teardown_db):
+async def owned_thread(setup_and_teardown_db, monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "llm_provider", "anthropic")
     factory = setup_and_teardown_db
 
     async with factory() as session:
@@ -436,7 +439,7 @@ async def test_invoke_http_status(
     from app.db.session import AsyncSessionLocal
     from app.db.models import Thread
 
-    monkeypatch.setattr(settings, "openai_api_key", None)
+    monkeypatch.setattr(settings, "anthropic_api_key", None)
     monkeypatch.setattr(settings, "llm_model", None)
 
     user_id, thread_id = owned_thread
@@ -556,12 +559,12 @@ async def test_invoke_http_success(
         ),
     )
 
-    monkeypatch.setattr(settings, "openai_api_key", "test-only")
+    monkeypatch.setattr(settings, "anthropic_api_key", "test-only")
     monkeypatch.setattr(settings, "llm_model", "mock-model")
 
     monkeypatch.setattr(
         threads,
-        "OpenAIAdapter",
+        "AnthropicAdapter",
         lambda **kwargs: gateway,
     )
 
@@ -1182,7 +1185,7 @@ async def test_resume_http_success(
     user_id, thread_id = owned_thread
     graph, executor, identity = interrupted_thread
 
-    monkeypatch.setattr(settings, "openai_api_key", None)
+    monkeypatch.setattr(settings, "anthropic_api_key", None)
     monkeypatch.setattr(settings, "llm_model", None)
 
     payload = {
@@ -1575,11 +1578,11 @@ async def test_unsupported_history_does_not_reserve_execution(
         user.is_owner = True
         await session.commit()
 
-    monkeypatch.setattr(settings, "openai_api_key", "test-key")
+    monkeypatch.setattr(settings, "anthropic_api_key", "test-key")
     monkeypatch.setattr(settings, "llm_model", "mock-model")
 
     provider = Mock(return_value=gateway)
-    monkeypatch.setattr(threads, "OpenAIAdapter", provider)
+    monkeypatch.setattr(threads, "AnthropicAdapter", provider)
 
     app.dependency_overrides[get_current_user] = lambda: user_id
 
@@ -1658,11 +1661,11 @@ async def test_concurrent_unsupported_history(
         user.is_owner = True
         await session.commit()
 
-    monkeypatch.setattr(settings, "openai_api_key", "test-key")
+    monkeypatch.setattr(settings, "anthropic_api_key", "test-key")
     monkeypatch.setattr(settings, "llm_model", "mock-model")
 
     provider = Mock(return_value=gateway)
-    monkeypatch.setattr(threads, "OpenAIAdapter", provider)
+    monkeypatch.setattr(threads, "AnthropicAdapter", provider)
 
     headers = {
         "Authorization": f"Bearer {create_access_token(user_id)}",
@@ -1795,11 +1798,11 @@ async def test_invoke_rechecks_history_after_initial_admission(
         user.is_owner = True
         await session.commit()
 
-    monkeypatch.setattr(settings, "openai_api_key", "test-key")
+    monkeypatch.setattr(settings, "anthropic_api_key", "test-key")
     monkeypatch.setattr(settings, "llm_model", "mock-model")
 
     provider = Mock(return_value=gateway)
-    monkeypatch.setattr(threads, "OpenAIAdapter", provider)
+    monkeypatch.setattr(threads, "AnthropicAdapter", provider)
 
     executor = AsyncMock()
     checkpointer = await setup_checkpointer()

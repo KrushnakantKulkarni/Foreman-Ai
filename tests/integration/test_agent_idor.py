@@ -90,7 +90,7 @@ async def test_01_user_a_creates_agent_successfully(client: AsyncClient, user_a:
     payload = {
         "name": "Research Assistant",
         "instructions": "You are a helpful research agent.",
-        "allowed_tools": ["web_search", "calculator"],
+        "allowed_tools": [],
     }
     resp = await client.post("/agents", json=payload, headers=auth_header(user_a["token"]))
 
@@ -112,7 +112,7 @@ async def test_02_user_b_cannot_get_user_a_agent_returns_404(client: AsyncClient
         json={
             "name": "Private Agent",
             "instructions": "Secret instructions",
-            "allowed_tools": ["web_search"],
+            "allowed_tools": [],
         },
         headers=auth_header(user_a["token"]),
     )
@@ -180,7 +180,7 @@ async def test_05_user_b_list_does_not_contain_user_a_agent(client: AsyncClient,
         json={
             "name": "Agent X",
             "instructions": "Owned by A",
-            "allowed_tools": ["web_search"],
+            "allowed_tools": [],
         },
         headers=auth_header(user_a["token"]),
     )
@@ -193,7 +193,7 @@ async def test_05_user_b_list_does_not_contain_user_a_agent(client: AsyncClient,
         json={
             "name": "Agent Y",
             "instructions": "Owned by B",
-            "allowed_tools": ["calculator"],
+            "allowed_tools": [],
         },
         headers=auth_header(user_b["token"]),
     )

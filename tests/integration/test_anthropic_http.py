@@ -23,7 +23,7 @@ EMAIL_ARGS = {
 
 
 @pytest.fixture
-async def owned_api_thread(client, db_session):
+async def owned_api_thread(client, db_session, provider_clients):
     user = User(
         email=f"{uuid4()}@example.com",
         password_hash="test-only",
@@ -157,6 +157,7 @@ async def test_anthropic_text_invoke(
 
     anthropic.assert_called_once()
     sdk.messages.create.assert_awaited_once()
+    assert sdk.messages.create.await_args.kwargs["system"] == "Answer briefly."
     openai.assert_not_called()
 
     await assert_metered_usage(
@@ -173,6 +174,10 @@ async def test_openai_provider_compatibility(
 
     monkeypatch.setattr(settings, "llm_provider", "openai")
     monkeypatch.setattr(settings, "openai_api_key", "test-openai-key")
+
+    thread = await db_session.get(Thread, thread_id)
+    correction = await client.patch(f"/agents/{thread.agent_id}", headers=headers, json={"allowed_tools": []})
+    assert correction.status_code == 200
 
     gateway = AsyncMock()
     gateway.chat.return_value = LLMResponse(
@@ -199,6 +204,10 @@ async def test_openai_provider_compatibility(
 
     openai.assert_called_once_with(api_key="test-openai-key")
     gateway.chat.assert_awaited_once()
+    messages = gateway.chat.await_args.args[0].messages
+    assert [(m.role, m.content) for m in messages] == [
+        ("system", "Answer briefly."), ("user", "Hello")
+    ]
     anthropic.assert_not_called()
 
     await assert_metered_usage(
@@ -228,6 +237,11 @@ async def test_selected_provider_key_required(
         "openai_api_key",
         None if provider == "openai" else "other-key",
     )
+
+    if provider == "openai":
+        thread = await db_session.get(Thread, thread_id)
+        correction = await client.patch(f"/agents/{thread.agent_id}", headers=headers, json={"allowed_tools": []})
+        assert correction.status_code == 200
 
     response = await client.post(
         f"/threads/{thread_id}/invoke",
@@ -313,6 +327,14 @@ async def test_native_email_approval_lifecycle(
     assert call.arguments == EMAIL_ARGS
     assert call.result is None
 
+    thread = await db_session.get(Thread, thread_id)
+    deletion = await client.delete(f"/agents/{thread.agent_id}", headers=headers)
+    assert deletion.status_code == 409
+    assert deletion.json()["code"] == "agent_has_threads"
+    await db_session.refresh(approval)
+    await db_session.refresh(call)
+    assert approval.status == "pending" and call.arguments == EMAIL_ARGS
+
     tools = sdk.messages.create.call_args.kwargs["tools"]
 
     assert [tool["name"] for tool in tools] == ["send_email"]
@@ -329,6 +351,13 @@ async def test_native_email_approval_lifecycle(
     }
 
     url = f"/threads/{thread_id}/resume"
+
+    if not decision:
+        monkeypatch.setattr(settings, "llm_provider", "openai")
+        blocked = await client.post(url, headers=resume_headers, json={**payload, "decision": True})
+        assert blocked.status_code == 409
+        assert blocked.json()["code"] == "unsupported_agent_tools"
+        handler.assert_not_awaited()
 
     resumed = await client.post(
         url,

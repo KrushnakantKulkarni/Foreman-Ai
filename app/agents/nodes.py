@@ -44,11 +44,15 @@ async def agent_node(
         raise ValueError("Agent gateway and model must be configured")
 
     messages = []
+    if "instructions" in state:
+        messages.append(Message(role="system", content=state["instructions"]))
 
     for message in history:
         if isinstance(message, HumanMessage):
             role = "user"
         elif isinstance(message, SystemMessage):
+            if "instructions" in state:
+                continue
             role = "system"
         elif isinstance(message, AIMessage):
             if message.tool_calls or message.invalid_tool_calls:

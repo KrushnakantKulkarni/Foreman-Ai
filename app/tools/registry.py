@@ -14,6 +14,7 @@ class ToolDefinition:
     name: str
     sensitive: bool = False
     handler: Callable[..., Awaitable] | None = None
+    proposal_provider: str | None = None
 
 
 TOOL_REGISTRY: Mapping[str, ToolDefinition] = MappingProxyType({
@@ -27,8 +28,17 @@ TOOL_REGISTRY: Mapping[str, ToolDefinition] = MappingProxyType({
         "send_email",
         sensitive=True,
         handler=send_email,
+        proposal_provider="anthropic",
     ),
 })
+
+
+def supports_tools(provider: str, names: Iterable[str]) -> bool:
+    return all(
+        name in TOOL_REGISTRY and TOOL_REGISTRY[name].proposal_provider == provider
+        and TOOL_REGISTRY[name].handler is not None
+        for name in names
+    )
 
 
 def get_tool(name: str) -> ToolDefinition:

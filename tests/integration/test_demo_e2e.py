@@ -284,6 +284,7 @@ async def test_complete_demo_access_lifecycle(
         (message.role, message.content)
         for message in llm_request.messages
     ] == [
+        ("system", "Answer questions briefly."),
         ("user", "Hello Foreman"),
         ("assistant", "Hello from Foreman"),
         ("user", "What did I say earlier?"),

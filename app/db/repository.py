@@ -1,3 +1,4 @@
+from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, func
 from app.db.models import Agent, Approval, Thread, ToolCall, User
@@ -65,14 +66,12 @@ class AgentRepository:
         *,
         id: uuid.UUID,
         user_id: uuid.UUID,
+        for_update: bool = False,
     ) -> Agent | None:
-        result = await session.execute(
-            select(Agent).where(
-                Agent.id == id,
-                Agent.user_id == user_id,
-            )
-        )
-        return result.scalar_one_or_none()
+        query = select(Agent).where(Agent.id == id, Agent.user_id == user_id)
+        if for_update:
+            query = query.with_for_update().execution_options(populate_existing=True)
+        return await session.scalar(query)
 
     async def list_for_user(
         self,
@@ -104,10 +103,18 @@ class AgentRepository:
         agent = await self.get_by_id(
             session,
             id=id,
+            for_update=True,
             user_id=user_id,
         )
         if agent is None:
             return None
+
+        active = select(Thread.id).where(
+            Thread.agent_id == id,
+            Thread.status.in_(("running", "waiting_approval")),
+        )
+        if await session.scalar(select(active.exists())):
+            raise HTTPException(409, detail={"code": "agent_busy"})
 
         for field, value in fields.items():
             setattr(agent, field, value)
@@ -125,10 +132,15 @@ class AgentRepository:
         agent = await self.get_by_id(
             session,
             id=id,
+            for_update=True,
             user_id=user_id,
         )
         if agent is None:
             return False
+
+        associated = select(Thread.id).where(Thread.agent_id == id)
+        if await session.scalar(select(associated.exists())):
+            raise HTTPException(409, detail={"code": "agent_has_threads"})
 
         await session.delete(agent)
         await session.flush()

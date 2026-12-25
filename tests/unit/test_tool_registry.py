@@ -118,16 +118,17 @@ async def test_unimplemented_tool_refused():
         await executor.execute("calculator", {})
 
 
-def test_agent_accepts_registered_tools():
+def test_agent_accepts_supported_tools(monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "llm_provider", "anthropic")
     agent = AgentCreate(
         name="Assistant",
         instructions="Help the user",
-        allowed_tools=["search_knowledge_base", "send_email"],
+        allowed_tools=["send_email"],
     )
 
-    assert agent.allowed_tools == [
-        "search_knowledge_base", "send_email"
-    ]
+    assert agent.allowed_tools == ["send_email"]
 
 
 # FR-038: Prompt injection resistance

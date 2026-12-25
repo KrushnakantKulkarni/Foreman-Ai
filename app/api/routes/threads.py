@@ -7,7 +7,7 @@ from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agents.execution import invoke_thread
+from app.agents.execution import invoke_thread, require_supported_tools
 from app.agents.graph import compile_agent_graph
 from app.api.deps import get_current_user
 from app.checkpointer.postgres_saver import get_checkpointer
@@ -400,6 +400,7 @@ async def invoke(
             detail={"code": "agent_not_found"},
         )
 
+    require_supported_tools(agent.allowed_tools)
     await require_invokes_enabled(session)
 
     api_key = (

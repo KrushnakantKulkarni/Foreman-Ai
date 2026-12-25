@@ -158,6 +158,15 @@ async def test_automatic_rag_execution(
 ):
     # FR-096, FR-097, FR-098, FR-102
 
+    # This injected gateway proposes RAG. Production adapters cannot.
+    from dataclasses import replace
+    from app.tools import registry
+
+    rag_tool = replace(registry.TOOL_REGISTRY["search_knowledge_base"],
+                       proposal_provider="openai", handler=RAGTool.search_documents)
+    monkeypatch.setattr(registry, "TOOL_REGISTRY",
+                        {**registry.TOOL_REGISTRY, rag_tool.name: rag_tool})
+
     vector = [1.0] + [0.0] * 1535
 
     async with setup_and_teardown_db() as session:
@@ -485,6 +494,7 @@ async def test_sensitive_http_execution_loop(
     )
 
     original_get_tool = execution.get_tool
+    monkeypatch.setattr(settings, "llm_provider", "anthropic")
     original_tool = original_get_tool("send_email")
     handler = AsyncMock(wraps=original_tool.handler)
 
@@ -500,13 +510,13 @@ async def test_sensitive_http_execution_loop(
         execution, "get_tool", get_test_tool
     )
     monkeypatch.setattr(
-        settings, "openai_api_key", "test-key"
+        settings, "anthropic_api_key", "test-key"
     )
     monkeypatch.setattr(
         settings, "llm_model", "mock-model"
     )
     monkeypatch.setattr(
-        threads, "OpenAIAdapter", lambda **kwargs: gateway
+        threads, "AnthropicAdapter", lambda **kwargs: gateway
     )
 
     app.dependency_overrides[get_current_user] = lambda: user_id
@@ -602,7 +612,7 @@ async def test_sensitive_http_execution_loop(
             await cp.close()
 
         # Resume must not require another provider call.
-        monkeypatch.setattr(settings, "openai_api_key", None)
+        monkeypatch.setattr(settings, "anthropic_api_key", None)
         monkeypatch.setattr(settings, "llm_model", None)
 
         payload = {

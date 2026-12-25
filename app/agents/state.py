@@ -15,6 +15,7 @@ class AgentState(TypedDict):
     """Shared state for agent execution."""
 
     messages: Annotated[list[AnyMessage], add_messages]
+    instructions: NotRequired[str]
     iteration_count: NotRequired[int]
     approval_decision: NotRequired[bool]
     run_id: NotRequired[str]

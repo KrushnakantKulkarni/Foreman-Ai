@@ -11,13 +11,19 @@ from app.db.repository import (
     ApprovalRepository,
     ThreadRepository,
 )
-from app.tools.registry import ToolExecutionError, get_tool
+from app.core.config import settings
+from app.tools.registry import ToolExecutionError, get_tool, supports_tools
 from app.tools.audit import execute_audited
 
 
 thread_repo = ThreadRepository()
 agent_repo = AgentRepository()
 approval_repo = ApprovalRepository()
+
+
+def require_supported_tools(names):
+    if not supports_tools(settings.llm_provider, names):
+        raise HTTPException(409, detail={"code": "unsupported_agent_tools"})
 
 
 async def invoke_thread(
@@ -32,7 +38,7 @@ async def invoke_thread(
 ) -> dict:
     """Acquire an owned thread and run its configured graph."""
 
-    thread = await thread_repo.get_by_id(
+    thread = await thread_repo.lock_owned_thread(
         session,
         id=thread_id,
         user_id=user_id,
@@ -47,6 +53,7 @@ async def invoke_thread(
     agent = await agent_repo.get_by_id(
         session,
         id=thread.agent_id,
+        for_update=True,
         user_id=user_id,
     )
 
@@ -57,6 +64,8 @@ async def invoke_thread(
         )
 
     allowed_tools = frozenset(agent.allowed_tools)
+    instructions = agent.instructions
+    require_supported_tools(allowed_tools)
 
     if (graph is None) == (graph_factory is None):
         raise ValueError("Provide exactly one graph or graph factory")
@@ -94,6 +103,7 @@ async def invoke_thread(
             {
                 "messages": [HumanMessage(content=message)],
                 "iteration_count": 0,
+                "instructions": instructions,
                 "run_id": str(run_id),
             },
             config=config,
@@ -242,7 +252,7 @@ async def resume_thread(
         )
 
     try:
-        thread = await thread_repo.get_by_id(
+        thread = await thread_repo.lock_owned_thread(
             session,
             id=thread_id,
             user_id=user_id,
@@ -260,6 +270,7 @@ async def resume_thread(
         agent = await agent_repo.get_by_id(
             session,
             id=thread.agent_id,
+            for_update=True,
             user_id=user_id,
         )
 
@@ -268,6 +279,9 @@ async def resume_thread(
                 status_code=404,
                 detail={"code": "agent_not_found"},
             )
+
+        if decision:
+            require_supported_tools(agent.allowed_tools)
 
         acquired = await thread_repo.compare_and_set_status(
             session,
@@ -315,8 +329,6 @@ async def resume_thread(
             raise ValueError("Unexpected interruption type")
 
         tool_calls = payload["tool_calls"]
-
-        await session.refresh(agent, with_for_update=True)
 
         prepared = []
 
