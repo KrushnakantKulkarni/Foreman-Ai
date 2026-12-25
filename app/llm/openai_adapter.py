@@ -14,7 +14,7 @@ from openai import (
     APITimeoutError as OpenAITimeoutError,
 )
 
-from app.llm.gateway import LLMGateway
+from app.core.budget import dispatch_chat
 from app.llm.models import (
     LLMRequest,
     LLMResponse,
@@ -46,7 +46,7 @@ class OpenAIAdapter:
             api_key: OpenAI API key (or compatible provider key)
             base_url: Optional custom base URL (e.g., for Azure OpenAI or proxies)
         """
-        kwargs: dict = {"api_key": api_key}
+        kwargs: dict = {"api_key": api_key, "max_retries": 0}
         if base_url is not None:
             kwargs["base_url"] = base_url
         
@@ -72,20 +72,18 @@ class OpenAIAdapter:
         ]
         
         try:
-            response = await self._client.chat.completions.create(
-                model=request.model,
-                messages=messages,
-                temperature=request.temperature,
-                max_tokens=request.max_tokens,
-            )
-        except OpenAIRateLimitError as exc:
-            raise RateLimitError(str(exc)) from exc
-        except OpenAIAuthError as exc:
-            raise AuthenticationError(str(exc)) from exc
-        except OpenAITimeoutError as exc:
-            raise TimeoutError(str(exc)) from exc
-        except APIError as exc:
-            raise LLMError(str(exc)) from exc
+            response = await dispatch_chat(self._client.chat.completions, "openai", {
+                "model": request.model, "messages": messages,
+                "temperature": request.temperature, "max_tokens": request.max_tokens,
+            })
+        except OpenAIRateLimitError:
+            raise RateLimitError("provider_rate_limited") from None
+        except OpenAIAuthError:
+            raise AuthenticationError("provider_authentication_failed") from None
+        except OpenAITimeoutError:
+            raise TimeoutError("provider_timeout") from None
+        except APIError:
+            raise LLMError("provider_unavailable") from None
         
         # Extract the response content
         choice = response.choices[0]

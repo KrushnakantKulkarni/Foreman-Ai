@@ -158,6 +158,7 @@ async def invoke_concurrency(user_id):
 
     timeout = asyncio.timeout(INVOKE_TIMEOUT_SECONDS)
     token = active_timeout.set(timeout)
+    retain_lease = False
     try:
         async with timeout:
             yield
@@ -168,15 +169,25 @@ async def invoke_concurrency(user_id):
             detail={"code": "invoke_timeout"},
         ) from None
 
+    except BaseException as exc:
+        from app.core.budget import BudgetCleanupUnconfirmed
+
+        if isinstance(exc, BudgetCleanupUnconfirmed):
+            retain_lease = True
+        raise
+
     finally:
         active_timeout.reset(token)
-        try:
-            await redis_command(
-                "EVAL",
-                RELEASE_LEASE_SCRIPT,
-                1,
-                key,
-                lease_id,
-            )
-        except RedisUnavailable:
-            logger.warning("invoke_lease_release_failed")
+        if retain_lease:
+            logger.warning("invoke_lease_retained_unconfirmed_cleanup")
+        else:
+            try:
+                await redis_command(
+                    "EVAL",
+                    RELEASE_LEASE_SCRIPT,
+                    1,
+                    key,
+                    lease_id,
+                )
+            except RedisUnavailable:
+                logger.warning("invoke_lease_release_failed")

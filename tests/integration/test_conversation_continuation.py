@@ -166,6 +166,9 @@ async def test_continuation_after_completed_sensitive_email_and_adapters(
         assert call.result["status"] == "mocked"
 
     # Both real provider adapters accept the projected representation (BAC-024.7).
+    from tests.integration.test_budget_http import raw_resource
+    from app.core.budget import paid_stage
+    from uuid import uuid4
     openai_adapter = OpenAIAdapter(api_key="test-key")
     openai_create = AsyncMock(return_value=SimpleNamespace(
         choices=[SimpleNamespace(message=SimpleNamespace(content="ok-openai"))],
@@ -173,7 +176,9 @@ async def test_continuation_after_completed_sensitive_email_and_adapters(
         usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1, total_tokens=2),
     ))
     openai_adapter._client.chat.completions.create = openai_create
-    await openai_adapter.chat(req2)
+    raw_resource(openai_adapter._client.chat.completions, "openai")
+    with paid_stage(owner, uuid4(), "chat"):
+        await openai_adapter.chat(req2.model_copy(update={"model": "gpt-4"}))
     sent_oai = openai_create.await_args.kwargs["messages"]
     assert [m["role"] for m in sent_oai] == ["system", "user", "assistant", "user"]
     assert all(isinstance(m["content"], str) for m in sent_oai)
@@ -185,7 +190,9 @@ async def test_continuation_after_completed_sensitive_email_and_adapters(
         usage=SimpleNamespace(input_tokens=1, output_tokens=1),
     ))
     anthropic_adapter._client.messages.create = anthropic_create
-    await anthropic_adapter.chat(req2)
+    raw_resource(anthropic_adapter._client.messages, "anthropic")
+    with paid_stage(owner, uuid4(), "chat"):
+        await anthropic_adapter.chat(req2.model_copy(update={"model": "claude-3-haiku"}))
     sent_ant = anthropic_create.await_args.kwargs
     assert sent_ant["system"] == "Always follow policy v2."
     assert [m["role"] for m in sent_ant["messages"]] == ["user", "assistant", "user"]

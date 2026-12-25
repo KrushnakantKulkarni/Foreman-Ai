@@ -1,10 +1,12 @@
 # app/db/models.py
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from sqlalchemy import (
     String,
     Text,
     Integer,
+    BigInteger,
+    Date,
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
@@ -286,4 +288,34 @@ class DemoRequest(Base):
             unique=True,
             postgresql_where=text("status = 'pending'"),
         ),
+    )
+
+class BudgetReservation(Base):
+    __tablename__ = "budget_reservations"
+    # Ledger correlation must survive deletion of the originating user and resources.
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    operation_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    operation_kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    operation_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    model: Mapped[str] = mapped_column(String(128), nullable=False)
+    budget_date: Mapped[date] = mapped_column(Date, nullable=False)
+    reserved_microusd: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    settled_microusd: Mapped[int | None] = mapped_column(Numeric(40, 0))
+    pricing_snapshot: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    __table_args__ = (
+        UniqueConstraint("user_id", "operation_id", "operation_kind", "operation_index"),
+        CheckConstraint("reserved_microusd >= 0 AND operation_index >= 0"),
+        CheckConstraint(
+            "(status IN ('reserved','uncertain') AND settled_microusd IS NULL AND settled_at IS NULL) OR "
+            "(settled_microusd IS NOT NULL AND settled_at IS NOT NULL AND "
+            "((status = 'settled' AND settled_microusd BETWEEN 0 AND reserved_microusd) OR "
+            "(status = 'overrun' AND settled_microusd > reserved_microusd)))"
+        ),
+        Index("ix_budget_user_day", "user_id", "budget_date"),
+        Index("ix_budget_day", "budget_date"),
     )

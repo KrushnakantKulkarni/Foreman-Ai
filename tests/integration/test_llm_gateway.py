@@ -16,6 +16,9 @@ Categories:
 """
 
 import pytest
+from app.core.budget import BudgetError
+from tests.integration.test_budget_http import funded_chat, raw_resource
+
 from unittest.mock import AsyncMock, patch, MagicMock
 
 from openai import (
@@ -79,7 +82,8 @@ def mock_openai():
 
 
 @pytest.fixture
-def adapter(mock_openai):
+def adapter(mock_openai, funded_chat):
+    raw_resource(mock_openai.chat.completions, 'openai')
     """Create an OpenAIAdapter with a mocked client."""
     return OpenAIAdapter(api_key="test-key")
 
@@ -300,14 +304,14 @@ async def test_16_generic_api_error(adapter, mock_openai):
 
 
 @pytest.mark.asyncio
-async def test_17_error_preserves_message(adapter, mock_openai):
-    """Error message from OpenAI is preserved in our exception."""
+async def test_17_error_sanitizes_message(adapter, mock_openai):
+    """The adapter exposes only a stable provider error code."""
     mock_openai.chat.completions.create.side_effect = OpenAIRateLimitError(
         message="slow down please", response=MagicMock(), body=None
     )
     with pytest.raises(RateLimitError) as exc_info:
         await adapter.chat(make_request())
-    assert "slow down please" in str(exc_info.value)
+    assert str(exc_info.value) == "provider_rate_limited"
 
 
 # ─────────────────────────────────────────────────────────────
@@ -334,11 +338,11 @@ async def test_19_gpt35_model(adapter, mock_openai):
 
 @pytest.mark.asyncio
 async def test_20_custom_model(adapter, mock_openai):
-    """Custom model name (e.g., fine-tuned) is forwarded."""
+    """Unpriced fine-tuned models are refused before dispatch."""
     mock_openai.chat.completions.create.return_value = make_mock_response()
-    await adapter.chat(make_request(model="ft:gpt-4:my-org:custom:abc123"))
-    call_kwargs = mock_openai.chat.completions.create.call_args.kwargs
-    assert call_kwargs["model"] == "ft:gpt-4:my-org:custom:abc123"
+    with pytest.raises(BudgetError, match="budget_pricing_unavailable"):
+        await adapter.chat(make_request(model="ft:gpt-4:my-org:custom:abc123"))
+    mock_openai.chat.completions.create.assert_not_awaited()
 
 
 # ─────────────────────────────────────────────────────────────
@@ -424,12 +428,17 @@ async def test_28_custom_temperature(adapter, mock_openai):
 
 
 @pytest.mark.asyncio
-async def test_29_custom_max_tokens(adapter, mock_openai):
-    """Custom max_tokens (2000) is forwarded."""
+async def test_29_custom_max_tokens(adapter, mock_openai, funded_chat):
+    """Custom max_tokens below the limit is forwarded; values above 1000 are capped."""
+    from uuid import uuid4
+    from app.core.budget import paid_stage
+
     mock_openai.chat.completions.create.return_value = make_mock_response()
     await adapter.chat(make_request(max_tokens=2000))
-    call_kwargs = mock_openai.chat.completions.create.call_args.kwargs
-    assert call_kwargs["max_tokens"] == 2000
+    assert mock_openai.chat.completions.create.call_args.kwargs["max_tokens"] == 1000
+    with paid_stage(funded_chat, uuid4(), "chat"):
+        await adapter.chat(make_request(max_tokens=250))
+    assert mock_openai.chat.completions.create.call_args.kwargs["max_tokens"] == 250
 
 
 @pytest.mark.asyncio
@@ -454,7 +463,7 @@ async def test_30_messages_are_serialized_correctly(adapter, mock_openai):
 
 
 @pytest.mark.asyncio
-async def test_anthropic_response_provider():
+async def test_anthropic_response_provider(funded_chat):
     from app.llm.anthropic_adapter import AnthropicAdapter
 
     with patch("app.llm.anthropic_adapter.AsyncAnthropic") as MockClient:
@@ -470,6 +479,7 @@ async def test_anthropic_response_provider():
             )
         )
 
+        raw_resource(client.messages, "anthropic")
         adapter = AnthropicAdapter(api_key="test-key")
         response = await adapter.chat(
             make_request(model="claude-3-sonnet")

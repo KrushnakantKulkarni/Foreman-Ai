@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import pytest
+from tests.integration.test_budget_http import raw_resource
 from sqlalchemy import select
 
 from app.agents import execution
@@ -66,10 +67,11 @@ def provider_clients(monkeypatch):
     monkeypatch.setattr(settings, "llm_provider", "anthropic")
     monkeypatch.setattr(settings, "anthropic_api_key", "test-key")
     monkeypatch.setattr(settings, "openai_api_key", None)
-    monkeypatch.setattr(settings, "llm_model", "mock-model")
+    monkeypatch.setattr(settings, "llm_model", "claude-3-haiku")
 
     sdk = Mock()
     sdk.messages.create = AsyncMock()
+    raw_resource(sdk.messages, "anthropic")
 
     anthropic = Mock(return_value=sdk)
     openai = Mock()
@@ -85,12 +87,94 @@ def provider_clients(monkeypatch):
 def native_response(*blocks):
     return SimpleNamespace(
         content=list(blocks),
-        model="mock-model",
+        model="claude-3-haiku",
         usage=SimpleNamespace(
             input_tokens=10,
             output_tokens=5,
         ),
     )
+
+
+@pytest.mark.parametrize("setting,value,status,code", [
+    ("owner_daily_budget_microusd", 1, 429, "user_budget_exceeded"),
+    ("platform_daily_budget_microusd", 1, 429, "platform_budget_exceeded"),
+    ("llm_model", "unpriced-model", 503, "budget_pricing_unavailable"),
+])
+async def test_paid_admission_denial(client, db_session, owned_api_thread, provider_clients,
+                                     monkeypatch, setting, value, status, code):
+    from app.db.models import BudgetReservation
+    headers, thread_id = owned_api_thread
+    monkeypatch.setattr(settings, setting, value)
+    response = await client.post(f"/threads/{thread_id}/invoke", headers=headers, json={"message": "private prompt"})
+    assert (response.status_code, response.json()["code"]) == (status, code)
+    assert "private prompt" not in response.text
+    provider_clients[1].messages.create.assert_not_awaited()
+    assert (await db_session.scalars(select(BudgetReservation))).all() == []
+
+
+async def test_kill_switch_before_initial_chat_and_oversized_http(
+    client, db_session, owned_api_thread, provider_clients,
+):
+    from sqlalchemy import update
+    from app.db.models import BudgetReservation, FeatureFlag
+
+    headers, thread_id = owned_api_thread
+    # 1. Kill switch disabled before initial chat denied with 503 invokes_disabled.
+    await db_session.execute(update(FeatureFlag).where(FeatureFlag.name == "INVOKES_ENABLED").values(enabled=False))
+    await db_session.commit()
+    disabled = await client.post(
+        f"/threads/{thread_id}/invoke",
+        headers={**headers, "Idempotency-Key": "switch-before-chat"},
+        json={"message": "hello"},
+    )
+    assert (disabled.status_code, disabled.json()["code"]) == (503, "invokes_disabled")
+    provider_clients[1].messages.create.assert_not_awaited()
+    assert (await db_session.scalars(select(BudgetReservation))).all() == []
+
+    # 2. Oversized UTF-8 outbound envelope (> 65536 bytes) denied before dispatch.
+    await db_session.execute(update(FeatureFlag).where(FeatureFlag.name == "INVOKES_ENABLED").values(enabled=True))
+    await db_session.commit()
+    oversized = await client.post(
+        f"/threads/{thread_id}/invoke",
+        headers={**headers, "Idempotency-Key": "oversized-utf8"},
+        json={"message": "\U0001f600" * 17000},
+    )
+    assert (oversized.status_code, oversized.json()["code"]) == (422, "provider_request_too_large")
+    provider_clients[1].messages.create.assert_not_awaited()
+    assert (await db_session.scalars(select(BudgetReservation))).all() == []
+
+
+async def test_budget_cleanup_unconfirmed_marks_execution_outcome_unknown(
+    client, db_session, owned_api_thread, provider_clients, monkeypatch,
+):
+    from sqlalchemy.ext.asyncio import AsyncSession
+    from app.core import budget
+    from app.db.models import BudgetReservation, IdempotencyKey
+
+    headers, thread_id = owned_api_thread
+    headers = {**headers, "Idempotency-Key": "cleanup-unconfirmed-chat"}
+    provider_clients[1].messages.create.return_value = native_response(SimpleNamespace(type="text", text="ok"))
+    settle = budget.settle
+
+    async def fail_close(*args):
+        original_close = AsyncSession.close
+        async def broken_close(session):
+            await original_close(session)
+            raise ConnectionError("private-cleanup-error")
+        with monkeypatch.context() as patch:
+            patch.setattr(AsyncSession, "close", broken_close)
+            return await settle(*args)
+
+    monkeypatch.setattr(budget, "settle", fail_close)
+    response = await client.post(f"/threads/{thread_id}/invoke", headers=headers, json={"message": "hello"})
+    assert (response.status_code, response.json()["code"]) == (503, "budget_reservation_uncertain")
+    assert "private-cleanup-error" not in response.text
+    thread = await db_session.get(Thread, thread_id, populate_existing=True)
+    assert (thread.status, thread.execution_outcome) == ("blocked", "outcome_unknown")
+    record = (await db_session.scalars(select(IdempotencyKey))).one()
+    assert record.status == "outcome_unknown"
+    reservation = (await db_session.scalars(select(BudgetReservation))).one()
+    assert reservation.status == "settled"
 
 
 
@@ -118,10 +202,10 @@ async def assert_metered_usage(
         assert record.user_id == thread.user_id
         assert record.agent_id == thread.agent_id
         assert record.provider == provider
-        assert record.model == "mock-model"
+        assert record.model == ("claude-3-haiku" if provider == "anthropic" else "mock-model")
         assert record.input_tokens == 10
         assert record.output_tokens == 5
-        assert float(record.cost_usd) == pytest.approx(0.0002)
+        assert float(record.cost_usd) == pytest.approx(0.000009 if provider == "anthropic" else 0.0002)
 
 
 @pytest.mark.asyncio

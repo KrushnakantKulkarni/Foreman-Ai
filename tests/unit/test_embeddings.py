@@ -1,11 +1,25 @@
 import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import httpx
 import pytest
 
 from app.llm import embeddings
+from app.core.budget import paid_stage
+from tests.integration.test_budget_http import funded_chat
+
+
+@pytest.fixture(autouse=True)
+def document_attempt(monkeypatch, funded_chat):
+    dispatch = embeddings.embed_texts
+
+    async def embed(*args, **kwargs):
+        with paid_stage(funded_chat, uuid4(), "document"):
+            return await dispatch(*args, **kwargs)
+
+    monkeypatch.setattr(embeddings, "embed_texts", embed)
 
 
 def vector(value=1):
@@ -83,7 +97,7 @@ async def test_batch_bounds(sdk):
 
     async def respond(*, input, **kwargs):
         assert 0 < len(input) <= 64
-        return reply([item(i) for i in range(len(input))])
+        return reply([item(i) for i in range(len(input))], {"prompt_tokens": len(input)})
 
     client.embeddings.create.side_effect = respond
     for count, key in [(0, "test"), (1025, "test"), (1, None)]:
@@ -129,7 +143,7 @@ async def test_passed_deadline_bounds_later_batch(sdk):
         if len(input) == 1:
             second_batch.set()
             await asyncio.Future()
-        return reply([item(i) for i in range(len(input))])
+        return reply([item(i) for i in range(len(input))], {"prompt_tokens": len(input)})
 
     client.embeddings.create.side_effect = response
     deadline = asyncio.get_running_loop().time() + 0.5
@@ -150,7 +164,7 @@ async def test_expired_deadline_never_allocates_provider(sdk):
 @pytest.mark.parametrize("limit", ["BATCH_TIMEOUT", "OPERATION_TIMEOUT"])
 async def test_deadline_does_not_retry(sdk, monkeypatch, limit):
     client, _ = sdk
-    monkeypatch.setattr(embeddings, limit, 0.02)
+    monkeypatch.setattr(embeddings, limit, 0.5)
 
     async def wait(**kwargs):
         await asyncio.Future()

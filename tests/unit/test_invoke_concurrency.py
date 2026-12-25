@@ -106,3 +106,35 @@ async def test_cancelled_invoke_releases_lease(monkeypatch):
             raise asyncio.CancelledError()
 
     assert command.await_count == 2
+
+
+async def test_unconfirmed_cleanup_retains_lease(monkeypatch):
+    from unittest.mock import Mock
+    from app.core.budget import BudgetCleanupUnconfirmed
+
+    command = AsyncMock(side_effect=[1, 1])
+    warning = Mock()
+    monkeypatch.setattr(rate_limiter, "redis_command", command)
+    monkeypatch.setattr(rate_limiter.logger, "warning", warning)
+
+    with pytest.raises(BudgetCleanupUnconfirmed):
+        async with rate_limiter.invoke_concurrency("user-1"):
+            raise BudgetCleanupUnconfirmed()
+
+    command.assert_awaited_once()
+    assert command.await_args.args[1] == rate_limiter.ACQUIRE_LEASE_SCRIPT
+    warning.assert_called_once_with("invoke_lease_retained_unconfirmed_cleanup")
+
+
+async def test_ordinary_financial_uncertainty_releases_lease(monkeypatch):
+    from app.core.budget import BudgetError
+
+    command = AsyncMock(side_effect=[1, 1])
+    monkeypatch.setattr(rate_limiter, "redis_command", command)
+
+    with pytest.raises(BudgetError, match="budget_reservation_uncertain"):
+        async with rate_limiter.invoke_concurrency("user-1"):
+            raise BudgetError("budget_reservation_uncertain")
+
+    assert command.await_count == 2
+    assert command.await_args_list[1].args[1] == rate_limiter.RELEASE_LEASE_SCRIPT

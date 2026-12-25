@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.deps import get_current_user
+from app.core.budget import BudgetCleanupUnconfirmed, BudgetError, paid_stage
 from app.core.config import settings
 from app.core.demo_access import require_demo_access
 from app.core.rate_limiter import enforce_rate_limit
@@ -149,16 +150,21 @@ async def embed_document(id: UUID, user_id: UUID = Depends(get_current_user)) ->
                     raise asyncio.CancelledError
 
             try:
-                vectors = await embed_texts(
-                    [chunk.content for chunk in chunks], api_key=api_key, usage=usage, cancelled=cancelled,
-                    deadline=deadline,
-                )
+                with paid_stage(user_id, run_id, "document"):
+                    vectors = await embed_texts(
+                        [chunk.content for chunk in chunks], api_key=api_key, usage=usage, cancelled=cancelled,
+                        deadline=deadline,
+                    )
                 if cancelled.is_set():
                     raise asyncio.CancelledError
                 return await _finish_embedding(user_id, id, run_id, chunks, vectors, cancelled, deadline)
             except (EmbeddingCleanupUnconfirmed, _EmbeddingCommitUnconfirmed):
                 raise
             except (Exception, asyncio.CancelledError) as exc:
+                if isinstance(exc, BudgetError) and exc.detail["code"] == "budget_reservation_uncertain":
+                    if isinstance(exc, BudgetCleanupUnconfirmed):
+                        release_slot = False
+                    raise
                 try:
                     await _fail_embedding(user_id, id, run_id)
                 except EmbeddingCleanupUnconfirmed:

@@ -14,7 +14,7 @@ from anthropic import (
     APITimeoutError as AnthropicTimeoutError,
 )
 
-from app.llm.gateway import LLMGateway
+from app.core.budget import dispatch_chat
 from app.llm.models import (
     LLMRequest,
     LLMResponse,
@@ -53,7 +53,7 @@ class AnthropicAdapter:
             api_key: Anthropic API key
             base_url: Optional custom base URL (e.g., for proxies)
         """
-        kwargs: dict = {"api_key": api_key}
+        kwargs: dict = {"api_key": api_key, "max_retries": 0}
         if base_url is not None:
             kwargs["base_url"] = base_url
         
@@ -136,15 +136,15 @@ class AnthropicAdapter:
             params["system"] = system_message
         
         try:
-            response = await self._client.messages.create(**params)
-        except AnthropicRateLimitError as exc:
-            raise RateLimitError(str(exc)) from exc
-        except AnthropicAuthError as exc:
-            raise AuthenticationError(str(exc)) from exc
-        except AnthropicTimeoutError as exc:
-            raise TimeoutError(str(exc)) from exc
-        except APIError as exc:
-            raise LLMError(str(exc)) from exc
+            response = await dispatch_chat(self._client.messages, "anthropic", params)
+        except AnthropicRateLimitError:
+            raise RateLimitError("provider_rate_limited") from None
+        except AnthropicAuthError:
+            raise AuthenticationError("provider_authentication_failed") from None
+        except AnthropicTimeoutError:
+            raise TimeoutError("provider_timeout") from None
+        except APIError:
+            raise LLMError("provider_unavailable") from None
         
         # Extract the response content
         # Anthropic returns content as a list of blocks; we take the first text block

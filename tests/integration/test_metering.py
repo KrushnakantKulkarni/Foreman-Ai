@@ -22,6 +22,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.llm.metering import metered_chat
 from app.llm.models import LLMRequest, LLMResponse, Message, Usage
 from app.llm.openai_adapter import OpenAIAdapter
+from tests.integration.test_budget_http import raw_resource
+from app.core.budget import paid_stage
 from app.llm.router import Router
 from app.db.models import UsageLog, User
 from app.db.session import AsyncSessionLocal
@@ -91,7 +93,7 @@ async def test_user(db_session: AsyncSession) -> uuid.UUID:
     """Create a test user directly in the database."""
     user = User(
         email="test-metering@example.com",
-        password_hash=get_password_hash("test-password"),
+        password_hash=get_password_hash("test-password"), is_owner=True,
     )
     db_session.add(user)
     await db_session.commit()
@@ -383,15 +385,17 @@ async def test_07_works_with_real_openai_adapter_mocked(
         mock_instance.chat.completions.create.return_value = mock_response
         MockClient.return_value = mock_instance
         
+        raw_resource(mock_instance.chat.completions, "openai")
         adapter = OpenAIAdapter(api_key="test-key")
         
-        response = await metered_chat(
-            gateway=adapter,
-            request=make_request(),
-            session=db_session,
-            user_id=test_user,
-            provider="openai",
-        )
+        with paid_stage(test_user, uuid.uuid4(), "chat"):
+            response = await metered_chat(
+                gateway=adapter,
+                request=make_request(),
+                session=db_session,
+                user_id=test_user,
+                provider="openai",
+            )
         await db_session.commit()
         
         # Verify response

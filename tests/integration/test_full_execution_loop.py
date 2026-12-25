@@ -462,7 +462,8 @@ async def test_automatic_rag_execution(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("audit_mode", [True], indirect=True)
-@pytest.mark.parametrize("case", ["provider-failure", "invalid-citation", "sql-failure", "empty"])
+@pytest.mark.parametrize("case", ["provider-failure", "invalid-citation", "sql-failure", "empty",
+                                  "disable-query", "disable-synthesis"])
 async def test_rag_http_accounts_available_usage_without_replay(
     client, db_session, monkeypatch, audit_mode, case,
 ):
@@ -472,7 +473,7 @@ async def test_rag_http_accounts_available_usage_without_replay(
     from sqlalchemy import event
 
     from app.auth.tokens import create_access_token
-    from app.db.models import IdempotencyKey
+    from app.db.models import FeatureFlag, IdempotencyKey
     from app.db.session import engine
     from app.llm import anthropic_adapter, embeddings
     from tests.unit.test_embeddings import item, reply
@@ -500,14 +501,29 @@ async def test_rag_http_accounts_available_usage_without_replay(
     proposal = SimpleNamespace(type="tool_use", name="search_knowledge_base",
                                id="rag-failure-call", input={"query": query})
     invalid_answer = SimpleNamespace(type="text", text="Evidence [S1] and [S_2].")
-    native = AsyncMock(side_effect=[
-        SimpleNamespace(content=[block], model="mock-model", usage=None)
+    from tests.integration.test_budget_http import raw_resource
+    responses = iter([
+        SimpleNamespace(content=[block], model="claude-3-haiku", usage=SimpleNamespace(input_tokens=10, output_tokens=5))
         for block in (proposal, invalid_answer)
     ])
+    async def disable():
+        from app.db.session import AsyncSessionLocal
+        from sqlalchemy import update
+        async with AsyncSessionLocal.begin() as session:
+            await session.execute(update(FeatureFlag).where(FeatureFlag.name == "INVOKES_ENABLED").values(enabled=False))
+
+    async def chat(**kwargs):
+        if case == "disable-query":
+            await disable()
+        return next(responses)
+
+    native = AsyncMock(side_effect=chat)
     monkeypatch.setattr(anthropic_adapter, "AsyncAnthropic",
-                        lambda **_: SimpleNamespace(messages=SimpleNamespace(create=native)))
+                        lambda **_: SimpleNamespace(messages=raw_resource(SimpleNamespace(create=native), "anthropic")))
     async def provide_embedding(**kwargs):
         assert engine.pool.checkedout() == 0
+        if case == "disable-synthesis":
+            await disable()
         return reply([item(0, vector)], {"prompt_tokens": 11})
 
     embed = AsyncMock(side_effect=provide_embedding)
@@ -523,7 +539,7 @@ async def test_rag_http_accounts_available_usage_without_replay(
     monkeypatch.setattr(settings, "openai_api_key", credential)
     monkeypatch.setattr(settings, "anthropic_api_key", "test-only-chat-key")
     monkeypatch.setattr(settings, "llm_provider", "anthropic")
-    monkeypatch.setattr(settings, "llm_model", "mock-model")
+    monkeypatch.setattr(settings, "llm_model", "claude-3-haiku")
 
     headers = {"Authorization": f"Bearer {create_access_token(user_id)}",
                "Idempotency-Key": "failed-rag-http"}
@@ -542,7 +558,10 @@ async def test_rag_http_accounts_available_usage_without_replay(
             response = await http.post(path, headers=headers, json=payload)
             assert response.status_code == {
                 "provider-failure": 503, "sql-failure": 503, "invalid-citation": 500, "empty": 200,
+                "disable-query": 503, "disable-synthesis": 503,
             }[case]
+            if case.startswith("disable-"):
+                assert response.json()["code"] == "invokes_disabled"
             if case in {"provider-failure", "sql-failure"}:
                 code = "provider" if case == "provider-failure" else "database"
                 assert response.json()["code"] == f"knowledge_search_{code}_failed"
@@ -552,7 +571,7 @@ async def test_rag_http_accounts_available_usage_without_replay(
                 assert response.json()["sources"] == []
                 assert replay.status_code == 200 and replay.json() == response.json()
             else:
-                assert (replay.status_code, replay.json()["code"]) == (409, "idempotency_failed")
+                assert (replay.status_code, replay.json()["code"]) == (409, "idempotency_outcome_unknown" if case == "provider-failure" else "idempotency_failed")
     finally:
         if case == "sql-failure":
             event.remove(engine.sync_engine, "before_cursor_execute", fail_retrieval)
@@ -561,14 +580,17 @@ async def test_rag_http_accounts_available_usage_without_replay(
     assert [tool["name"] for tool in native.await_args_list[0].kwargs["tools"]] == ["search_knowledge_base"]
     if case == "invalid-citation":
         assert "tools" not in native.await_args_list[1].kwargs
-    embed.assert_awaited_once()
-    assert embed.await_args.kwargs["input"] == [query]
+    if case == "disable-query":
+        embed.assert_not_awaited()
+    else:
+        embed.assert_awaited_once()
+        assert embed.await_args.kwargs["input"] == [query]
     embedding_sdk.close.assert_awaited_once()
 
     usage = (await db_session.scalars(select(UsageLog).where(
         UsageLog.user_id == user_id, UsageLog.provider == "openai",
     ))).all()
-    if case == "provider-failure":
+    if case in {"provider-failure", "disable-query"}:
         assert usage == []
     else:
         from decimal import Decimal
@@ -585,10 +607,21 @@ async def test_rag_http_accounts_available_usage_without_replay(
         assert record.status == "completed" and record.response_body == response.json()
     else:
         assert (thread.status, thread.execution_outcome, thread.execution_error_code) == (
-            "blocked", "failed", "execution_failed",
+            "blocked", "outcome_unknown" if case == "provider-failure" else "failed", "execution_failed",
         )
-        assert record.status == "failed" and record.response_body is None
+        assert record.status == thread.execution_outcome and record.response_body is None
     assert record.run_id == thread.run_id
+    from app.db.models import BudgetReservation
+    ledger = (await db_session.scalars(select(BudgetReservation).where(
+        BudgetReservation.operation_id == thread.run_id,
+    ).order_by(BudgetReservation.created_at))).all()
+    expected = [("chat", "settled")]
+    if case != "disable-query":
+        expected.append(("query", "reserved" if case == "provider-failure" else "settled"))
+    if case == "invalid-citation":
+        expected.append(("synthesis", "settled"))
+    assert [(row.operation_kind, row.status) for row in ledger] == expected
+    assert all(row.user_id == user_id and row.operation_index == 0 for row in ledger)
     cp = await setup_checkpointer()
     try:
         graph = compile_agent_graph(cp.saver)
@@ -607,7 +640,7 @@ async def test_rag_http_accounts_available_usage_without_replay(
     path, = set(directory.glob("*.jsonl")) - before
     action, = [row for row in map(json.loads, path.read_text(encoding="utf-8").splitlines())
                if row.get("event_type") == "ACTION_RECORD"]
-    assert (action["output_hash"] is None) == (case in {"provider-failure", "sql-failure"})
+    assert (action["output_hash"] is None) == (case in {"provider-failure", "sql-failure", "disable-query"})
 
 
 @pytest.mark.asyncio

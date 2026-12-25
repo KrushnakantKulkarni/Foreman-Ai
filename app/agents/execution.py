@@ -15,6 +15,7 @@ from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
 from langchain_core.messages import HumanMessage
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
 
 from app.core.idempotency import (
     complete_request,
@@ -28,6 +29,8 @@ from app.db.repository import (
     ThreadRepository,
 )
 from app.core.config import settings
+from app.core.budget import BudgetError
+from app.db.models import BudgetReservation
 from app.core.rate_limiter import active_timeout
 from app.tools.registry import ToolExecutionError, get_tool, supports_tools
 from app.tools.audit import execute_audited
@@ -81,6 +84,14 @@ async def execution_lifecycle(
         if await _rollback_bounded(session):
             try:
                 async with asyncio.timeout(CLEANUP_TIMEOUT_SECONDS):
+                    if not uncertain:
+                        unresolved = await session.scalar(select(BudgetReservation.id).where(
+                            BudgetReservation.user_id == user_id, BudgetReservation.operation_id == run_id,
+                            BudgetReservation.status.in_(("reserved", "uncertain")),
+                        ).limit(1))
+                        if unresolved or (isinstance(exc, BudgetError) and
+                                          exc.detail["code"] == "budget_reservation_uncertain"):
+                            outcome = "outcome_unknown"
                     changed = await thread_repo.compare_and_set_status(
                         session, id=thread_id, user_id=user_id, run_id=run_id,
                         expected_status="running", new_status="blocked",

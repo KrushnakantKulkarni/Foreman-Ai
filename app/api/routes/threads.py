@@ -14,6 +14,7 @@ from app.agents.execution import invoke_thread, require_supported_tools
 from app.agents.graph import compile_agent_graph
 from app.api.deps import get_current_user
 from app.checkpointer.postgres_saver import get_checkpointer
+from app.core.budget import paid_stage
 from app.core.config import settings
 from app.core.demo_access import require_demo_access
 from app.core.feature_flags import require_invokes_enabled
@@ -523,14 +524,17 @@ async def invoke(
                 try:
                     rag = RAGTool(api_key=settings.openai_api_key)
                     try:
-                        chunks = await rag.search_documents(
-                            query=query, user_id=current_user,
-                            session=retrieval_session, limit=5, usage=query_usage,
-                        )
+                        with paid_stage(current_user, run_id, "query"):
+                            chunks = await rag.search_documents(
+                                query=query, user_id=current_user,
+                                session=retrieval_session, limit=5, usage=query_usage,
+                            )
                         bounded = [chunk.__dict__ | {"content": chunk.content[:1000]} for chunk in chunks]
                         return jsonable_encoder(bounded)
                     finally:
                         await wait_for_cleanup(asyncio.create_task(close_retrieval()))
+                except HTTPException:
+                    raise
                 except EmbeddingTimeout:
                     raise HTTPException(504, detail={"code": "knowledge_search_timeout"}) from None
                 except EmbeddingError:
@@ -561,14 +565,15 @@ async def invoke(
 
                 class MeteredGateway:
                     async def chat(self, request):
-                        return await metered_chat(
-                            gateway=gateway,
-                            request=request,
-                            session=session,
-                            user_id=current_user,
-                            agent_id=metering_agent_id,
-                            provider=settings.llm_provider,
-                        )
+                        with paid_stage(current_user, run_id, "chat"):
+                            return await metered_chat(
+                                gateway=gateway,
+                                request=request,
+                                session=session,
+                                user_id=current_user,
+                                agent_id=metering_agent_id,
+                                provider=settings.llm_provider,
+                            )
 
                 synthesis_gateway = None
                 if "search_knowledge_base" in allowed_tools:
@@ -576,11 +581,12 @@ async def invoke(
 
                     class MeteredSynthesisGateway:
                         async def chat(self, request):
-                            return await metered_chat(
-                                gateway=synthesis_adapter, request=request, session=None,
-                                user_id=current_user, agent_id=metering_agent_id,
-                                provider="anthropic",
-                            )
+                            with paid_stage(current_user, run_id, "synthesis"):
+                                return await metered_chat(
+                                    gateway=synthesis_adapter, request=request, session=None,
+                                    user_id=current_user, agent_id=metering_agent_id,
+                                    provider="anthropic",
+                                )
                     synthesis_gateway = MeteredSynthesisGateway()
 
                 return compile_agent_graph(

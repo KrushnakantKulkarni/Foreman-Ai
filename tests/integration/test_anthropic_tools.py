@@ -1,7 +1,11 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+from uuid import uuid4
+from app.core.budget import paid_stage
 
 import pytest
+from tests.integration.test_budget_http import funded_chat, raw_resource
+
 
 from app.llm.anthropic_adapter import AnthropicAdapter
 from app.llm.models import LLMRequest, Message
@@ -19,14 +23,14 @@ def make_request():
         messages=[
             Message(role="user", content="Send a demo email")
         ],
-        model="test-anthropic-model",
+        model="claude-3-haiku",
     )
 
 
 def make_response(*blocks):
     return SimpleNamespace(
         content=list(blocks),
-        model="test-anthropic-model",
+        model="claude-3-haiku",
         usage=SimpleNamespace(
             input_tokens=100,
             output_tokens=50,
@@ -44,11 +48,12 @@ def tool_block(name="send_email", arguments=None):
 
 
 @pytest.fixture
-def mock_client():
+def mock_client(funded_chat):
     with patch(
         "app.llm.anthropic_adapter.AsyncAnthropic"
     ) as client:
         client.return_value.messages.create = AsyncMock()
+        raw_resource(client.return_value.messages, "anthropic")
         yield client.return_value
 
 
@@ -104,7 +109,7 @@ async def test_unavailable_tools_not_advertised(
 
 
 @pytest.mark.asyncio
-async def test_authorized_rag_schema_and_proposal(mock_client):
+async def test_authorized_rag_schema_and_proposal(mock_client, funded_chat):
     from app.llm.anthropic_adapter import LLMError
     mock_client.messages.create.return_value = make_response(
         tool_block("search_knowledge_base", {"query": "accounting"})
@@ -115,12 +120,12 @@ async def test_authorized_rag_schema_and_proposal(mock_client):
     assert schema == {"type": "object", "properties": {"query": {"type": "string", "minLength": 1, "maxLength": 1000}}, "required": ["query"], "additionalProperties": False}
     assert result.tool_calls[0].arguments == {"query": "accounting"}
     mock_client.messages.create.return_value = make_response(tool_block("search_knowledge_base", {"query": "x", "user_id": "foreign"}))
-    with pytest.raises(LLMError, match="Invalid tool arguments"):
+    with paid_stage(funded_chat, uuid4(), "chat"), pytest.raises(LLMError, match="Invalid tool arguments"):
         await adapter.chat(make_request())
 
 
 @pytest.mark.asyncio
-async def test_multiple_or_mixed_rag_proposals_rejected(mock_client):
+async def test_multiple_or_mixed_rag_proposals_rejected(mock_client, funded_chat):
     from app.llm.anthropic_adapter import LLMError
     rag1 = tool_block("search_knowledge_base", {"query": "one"})
     rag2 = tool_block("search_knowledge_base", {"query": "two"})
@@ -132,7 +137,7 @@ async def test_multiple_or_mixed_rag_proposals_rejected(mock_client):
     email = tool_block()
     email.id = "toolu_test_003"
     mock_client.messages.create.return_value = make_response(rag1, email)
-    with pytest.raises(LLMError, match="knowledge-base proposal batch"):
+    with paid_stage(funded_chat, uuid4(), "chat"), pytest.raises(LLMError, match="knowledge-base proposal batch"):
         await adapter.chat(make_request())
 
 
@@ -316,7 +321,7 @@ async def test_invalid_tool_call_id(mock_client, call_id):
 
 
 @pytest.mark.asyncio
-async def test_anthropic_sdk_signature_compatibility():
+async def test_anthropic_sdk_signature_compatibility(funded_chat):
     """Enforce the installed SDK's actual messages.create contract."""
     from types import SimpleNamespace
     from unittest.mock import create_autospec, patch
@@ -346,6 +351,7 @@ async def test_anthropic_sdk_signature_compatibility():
             return create(None, **kwargs)
 
         mock_client.return_value.messages.create = create_message
+        raw_resource(mock_client.return_value.messages, "anthropic")
 
         adapter = AnthropicAdapter(api_key="test-key")
 

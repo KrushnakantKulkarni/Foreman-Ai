@@ -1,7 +1,7 @@
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -45,6 +45,18 @@ class Settings(BaseSettings):
     local_redis_url: str | None = Field(default=None, repr=False)
     redis_timeout_seconds: float = 3.0
     cors_allowed_origins: list[str] = []
+
+    demo_daily_budget_microusd: int = Field(default=100_000, ge=0, le=2**63 - 1)
+    owner_daily_budget_microusd: int = Field(default=1_000_000, ge=0, le=2**63 - 1)
+    platform_daily_budget_microusd: int = Field(default=2_000_000, ge=0, le=2**63 - 1)
+
+    @field_validator("demo_daily_budget_microusd", "owner_daily_budget_microusd",
+                     "platform_daily_budget_microusd", mode="before")
+    @classmethod
+    def validate_microusd(cls, value):
+        if type(value) is int or (isinstance(value, str) and value.isascii() and value.isdecimal()):
+            return value
+        raise ValueError("Budget must be a whole number of micro-USD")
 
     audit_enabled: bool = False
     audit_data_dir: str = "~/.foreman/audit"

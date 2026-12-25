@@ -11,6 +11,7 @@ from app.api.routes import documents
 from app.core import rate_limiter
 from app.core.redis_client import RedisUnavailable, redis_command
 from app.db.models import Document, DocumentUpload, UsageLog
+from app.db.models import BudgetReservation, FeatureFlag
 from app.db.session import AsyncSessionLocal, engine
 from app.llm import embeddings
 from tests.integration.test_documents import headers, make_user
@@ -60,6 +61,130 @@ async def usage_tokens(session, user_id):
     return sorted(row.input_tokens for row in rows)
 
 
+@pytest.mark.parametrize("lost", ["settlement_ack", "cleanup"])
+async def test_unconfirmed_settlement_stops_document(client, db_session, sdk, monkeypatch, lost):
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    owner = await make_user(db_session)
+    doc = await upload(db_session, owner, 65)
+    before_slots = documents.embedding_slots._value
+    settle = embeddings.settle
+    async def interrupt(*args):
+        method = "commit" if lost == "settlement_ack" else "close"
+        original = getattr(AsyncSession, method)
+        async def lose_ack(session):
+            await original(session)
+            raise ConnectionError("private-test-detail")
+        with monkeypatch.context() as patch:
+            patch.setattr(AsyncSession, method, lose_ack)
+            return await settle(*args)
+    monkeypatch.setattr(embeddings, "settle", interrupt)
+    try:
+        response = await embed(client, owner, doc)
+        assert (response.status_code, response.json()["code"]) == (503, "budget_reservation_uncertain")
+        assert "private-test-detail" not in response.text
+        record, vectors = await state(doc)
+        assert record.status == "processing" and all(v is None for v in vectors)
+        assert (await embed(client, owner, doc)).status_code == 409
+        sdk[0].embeddings.create.assert_awaited_once()
+        row = (await db_session.scalars(select(BudgetReservation))).one()
+        assert row.operation_id == record.embedding_run_id and row.operation_index == 0
+        assert row.settled_microusd == 20
+        expected_slots = before_slots - 1 if lost == "cleanup" else before_slots
+        assert documents.embedding_slots._value == expected_slots
+    finally:
+        if documents.embedding_slots._value < before_slots:
+            documents.embedding_slots.release()
+
+
+async def test_embedding_lifecycle_retry_and_uncertain_usage(client, db_session, sdk):
+    import httpx
+    from openai import APITimeoutError
+
+    owner = await make_user(db_session)
+    doc = await upload(db_session, owner, 65)
+    create = sdk[0].embeddings.create
+    original = create.side_effect
+
+    # 1. Confirmed local provider termination with uncertain billing allows explicit retry with new run_id.
+    create.side_effect = APITimeoutError(request=httpx.Request("POST", "https://api.openai.com/v1/embeddings"))
+    response = await embed(client, owner, doc)
+    assert (response.status_code, response.json()["code"]) == (504, "embedding_timeout")
+    first_upload, vectors = await state(doc)
+    first_run = first_upload.embedding_run_id
+    assert first_upload.status == "failed" and all(v is None for v in vectors)
+    rows = (await db_session.scalars(select(BudgetReservation))).all()
+    assert [(r.operation_id, r.operation_index, r.status) for r in rows] == [(first_run, 0, "reserved")]
+
+    # 2. Retry gets a new operation identity & reservation; batch 0 zero usage stops batch 1 and retains exposure.
+    async def zero_usage(**kwargs):
+        from tests.unit.test_embeddings import item, reply
+        return reply([item(i) for i in range(len(kwargs["input"]))], {"prompt_tokens": 0, "total_tokens": 0})
+    create.side_effect = zero_usage
+    response = await embed(client, owner, doc)
+    assert (response.status_code, response.json()["code"]) == (503, "budget_reservation_uncertain")
+    second_upload, vectors = await state(doc)
+    second_run = second_upload.embedding_run_id
+    assert second_run != first_run and second_upload.status == "processing" and all(v is None for v in vectors)
+    assert (await embed(client, owner, doc)).status_code == 409
+    rows = (await db_session.scalars(select(BudgetReservation).order_by(BudgetReservation.created_at))).all()
+    assert [(r.operation_id, r.operation_index, r.status) for r in rows] == [
+        (first_run, 0, "reserved"), (second_run, 0, "uncertain"),
+    ]
+    assert all(r.settled_microusd is None and r.reserved_microusd > 0 for r in rows)
+    create.side_effect = original
+
+
+async def test_switch_before_first_batch_and_user_budget_denial(client, db_session, sdk, monkeypatch):
+    from app.core.config import settings
+
+    owner = await make_user(db_session)
+    doc = await upload(db_session, owner, 1)
+    before_slots = documents.embedding_slots._value
+
+    # 1. User budget denied before batch 0: zero provider calls, upload failed, slot released.
+    monkeypatch.setattr(settings, "owner_daily_budget_microusd", 1)
+    response = await embed(client, owner, doc)
+    assert (response.status_code, response.json()["code"]) == (429, "user_budget_exceeded")
+    upload_row, vectors = await state(doc)
+    assert upload_row.status == "failed" and vectors == [None]
+    sdk[0].embeddings.create.assert_not_awaited()
+    assert (await db_session.scalars(select(BudgetReservation))).all() == []
+    assert documents.embedding_slots._value == before_slots
+
+    # 2. Kill switch disabled before batch 0: zero provider calls, upload failed, slot released.
+    monkeypatch.setattr(settings, "owner_daily_budget_microusd", 1_000_000)
+    await db_session.execute(update(FeatureFlag).where(FeatureFlag.name == "INVOKES_ENABLED").values(enabled=False))
+    await db_session.commit()
+    response = await embed(client, owner, doc)
+    assert (response.status_code, response.json()["code"]) == (503, "invokes_disabled")
+    upload_row, vectors = await state(doc)
+    assert upload_row.status == "failed" and vectors == [None]
+    sdk[0].embeddings.create.assert_not_awaited()
+    assert (await db_session.scalars(select(BudgetReservation))).all() == []
+    assert documents.embedding_slots._value == before_slots
+
+
+async def test_switch_between_batches(client, db_session, sdk):
+    owner = await make_user(db_session)
+    doc = await upload(db_session, owner, 65)
+    create = sdk[0].embeddings.create
+    respond = create.side_effect
+    async def disable_after_dispatch(**kwargs):
+        async with AsyncSessionLocal.begin() as session:
+            await session.execute(update(FeatureFlag).where(FeatureFlag.name == "INVOKES_ENABLED").values(enabled=False))
+        return await respond(**kwargs)
+    create.side_effect = disable_after_dispatch
+    response = await embed(client, owner, doc)
+    assert (response.status_code, response.json()["code"]) == (503, "invokes_disabled")
+    upload_row, vectors = await state(doc)
+    assert vectors == [None] * 65 and upload_row.status == "failed"
+    create.assert_awaited_once()
+    row = (await db_session.scalars(select(BudgetReservation))).one()
+    assert (row.operation_id, row.operation_index, row.settled_microusd) == (upload_row.embedding_run_id, 0, 20)
+    assert await usage_tokens(db_session, owner) == [1000]
+
+
 async def test_http_access_and_ready_replay(client, db_session, sdk):
     provider, factory = sdk
     owner = await make_user(db_session)
@@ -83,6 +208,10 @@ async def test_http_access_and_ready_replay(client, db_session, sdk):
     assert len(vectors[0]) == 1536 and vectors[0][0] == 1
     provider.embeddings.create.assert_awaited_once()
     assert await usage_tokens(db_session, owner) == [1000]
+    ledger = (await db_session.scalars(select(BudgetReservation))).one()
+    assert (ledger.operation_id, ledger.operation_index, ledger.status, ledger.settled_microusd) == (
+        row.embedding_run_id, 0, "settled", 20,
+    )
 
 
 @pytest.mark.parametrize("failure,status,code", [
@@ -458,7 +587,12 @@ async def test_deadline_after_commit_preserves_durable_state(client, db_session,
             committed.set()
             await asyncio.Future()
 
-    monkeypatch.setattr(session_type, "commit", lose_ack)
+    def document_session():
+        session = AsyncSessionLocal()
+        session.commit = lambda: lose_ack(session)
+        return session
+
+    monkeypatch.setattr(documents, "AsyncSessionLocal", document_session)
     task = asyncio.create_task(embed(client, owner, doc))
     await asyncio.wait_for(committed.wait(), 4)
     response = await asyncio.wait_for(task, 4)
