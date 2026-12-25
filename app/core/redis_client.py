@@ -3,8 +3,12 @@ import math
 from urllib.parse import urlsplit
 
 import httpx
+import redis.asyncio as redis_async
+from redis.backoff import NoBackoff
+from redis.exceptions import RedisError
+from redis.retry import Retry
 
-from app.core.config import settings
+from app.core.config import settings, validate_local_redis_url
 
 
 class RedisUnavailable(Exception):
@@ -12,6 +16,9 @@ class RedisUnavailable(Exception):
 
 
 async def redis_command(*command):
+    if settings.local_redis_url:
+        return await _native_redis_command(*command)
+
     url = settings.upstash_redis_rest_url
     token = settings.upstash_redis_rest_token
     timeout = settings.redis_timeout_seconds
@@ -70,3 +77,45 @@ async def redis_command(*command):
         TypeError,
     ):
         raise RedisUnavailable("Redis operation failed") from None
+
+
+async def _native_redis_command(*command):
+    timeout = settings.redis_timeout_seconds
+    client = None
+    command_cancelled = False
+    try:
+        if settings.environment != "local":
+            raise ValueError("Native Redis is local-only")
+        if settings.upstash_redis_rest_url or settings.upstash_redis_rest_token:
+            raise ValueError("Ambiguous Redis configuration")
+        url = validate_local_redis_url(settings.local_redis_url)
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("Invalid Redis timeout")
+
+        async with asyncio.timeout(timeout):
+            client = redis_async.Redis.from_url(
+                url,
+                socket_connect_timeout=timeout,
+                socket_timeout=timeout,
+                retry=Retry(NoBackoff(), 0),
+                retry_on_timeout=False,
+                decode_responses=False,
+            )
+            result = await client.execute_command(*command)
+            if command and str(command[0]).upper() == "PING":
+                if result is True or result == b"PONG" or result == "PONG":
+                    return "PONG"
+                raise ValueError("Invalid PING response")
+            return result
+    except asyncio.CancelledError:
+        command_cancelled = True
+        raise
+    except (RedisError, TimeoutError, OSError, ValueError, TypeError):
+        raise RedisUnavailable("Redis operation failed") from None
+    finally:
+        if client is not None:
+            try:
+                await asyncio.wait_for(client.aclose(), timeout=timeout)
+            except (RedisError, TimeoutError, OSError):
+                if not command_cancelled:
+                    raise RedisUnavailable("Redis operation failed") from None
