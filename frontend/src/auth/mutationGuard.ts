@@ -1,7 +1,7 @@
 import { ApiError } from '../api/errors'
 import { isAgentId, normalizeId } from '../api/contracts'
 
-type Operation = 'create' | 'invoke' | 'approve' | 'reject' | 'expire' | 'recover' | 'document_upload' | 'document_embed' | 'document_delete'
+type Operation = 'create' | 'invoke' | 'approve' | 'reject' | 'expire' | 'recover' | 'document_upload' | 'document_embed' | 'document_delete' | 'demo_approve' | 'demo_deny'
 export type OperationState = 'ready' | 'blocked' | 'unavailable'
 const prefix = 'foreman-operation-v1:'
 const recoveryPrefix = 'foreman-recovery-v1:'
@@ -12,8 +12,9 @@ export class OperationGuardError extends Error {
   constructor(message: string) { super(message); this.name = 'OperationGuardError' }
 }
 function storageKey(identity: string, scope: string): string {
-  if (!isAgentId(identity) || (scope !== 'creation' && scope !== 'documents' && !isAgentId(scope))) throw new OperationGuardError('Operation protection is unavailable. No request was sent.')
-  return `${prefix}${normalizeId(identity)}:${scope === 'creation' || scope === 'documents' ? scope : normalizeId(scope)}`
+  const ownerScope = scope.startsWith('owner:') && isAgentId(scope.slice(6))
+  if (!isAgentId(identity) || (scope !== 'creation' && scope !== 'documents' && !isAgentId(scope) && !ownerScope)) throw new OperationGuardError('Operation protection is unavailable. No request was sent.')
+  return `${prefix}${normalizeId(identity)}:${ownerScope ? `owner:${normalizeId(scope.slice(6))}` : scope === 'creation' || scope === 'documents' ? scope : normalizeId(scope)}`
 }
 function recoveryKey(identity: string, scope: string): string {
   if (!isAgentId(identity) || !isAgentId(scope)) throw new OperationGuardError('Operation protection is unavailable. No request was sent.')
@@ -26,6 +27,10 @@ function storage(): Storage {
   } catch { throw new OperationGuardError('Operation protection is unavailable. No request was sent.') }
 }
 function locksAvailable(): boolean { return typeof navigator !== 'undefined' && !!navigator.locks && typeof navigator.locks.request === 'function' }
+export function demoDecisionCompleted(identity: string, requestId: string): boolean {
+  try { return storage().getItem(`${storageKey(identity, `owner:${requestId}`)}:completed`) !== null }
+  catch { return false }
+}
 function announce() { if (typeof window !== 'undefined') window.dispatchEvent(new Event(notice)) }
 function announceRetry() { if (typeof window !== 'undefined') window.dispatchEvent(new Event(retryNotice)) }
 export function operationState(identity: string, scope: string): OperationState {
@@ -106,6 +111,9 @@ const rejections: Record<string, number> = {
 }
 function rejected(error: unknown, operation: Operation): boolean {
   if (!(error instanceof ApiError) || !error.problem.code) return false
+  if (operation === 'demo_approve' || operation === 'demo_deny') {
+    return (error.problem.code === 'invalid_token' && error.problem.status === 401) || (error.problem.code === 'owner_required' && error.problem.status === 403) || (error.problem.code === 'demo_request_not_found' && error.problem.status === 404) || (['demo_request_already_decided', 'demo_account_not_found'].includes(error.problem.code) && error.problem.status === 409)
+  }
   if (error.problem.code === 'concurrency_limit_exceeded') {
     return operation === 'invoke' && error.problem.status === 429
   }
@@ -128,12 +136,14 @@ function rejected(error: unknown, operation: Operation): boolean {
 export async function guardMutation<T>(identity: string, scope: string, operation: Operation, runId: string | null, action: (sent: () => void) => Promise<T>): Promise<T> {
   const lockKey = storageKey(identity, scope)
   const markerKey = operation === 'recover' ? recoveryKey(identity, scope) : lockKey
+  const completionKey = operation === 'demo_approve' || operation === 'demo_deny' ? `${lockKey}:completed` : null
   const normalizedRunId = runId !== null ? normalizeId(runId) : null
   if (!locksAvailable() || (runId !== null && !isAgentId(runId))) throw new OperationGuardError('Operation protection is unavailable. No request was sent.')
   return navigator.locks.request(lockKey, { mode: 'exclusive', ifAvailable: true }, async lock => {
     if (!lock) throw new OperationGuardError('Another tab is processing this operation. No request was sent.')
     const store = storage()
     try {
+      if (completionKey && store.getItem(completionKey) !== null) throw new OperationGuardError('This request was already decided. Refresh the pending list.')
       if (store.getItem(markerKey) !== null) {
         throw new OperationGuardError(operation === 'recover'
           ? 'An earlier recovery is unresolved. Refresh the authoritative state; duplicate recovery is blocked.'
@@ -155,6 +165,10 @@ export async function guardMutation<T>(identity: string, scope: string, operatio
     let clear = false
     try {
       const result = await action(() => { sent = true })
+      if (completionKey) {
+        store.setItem(completionKey, '1')
+        if (store.getItem(completionKey) !== '1') throw new Error('Could not persist decision completion')
+      }
       clear = true
       return result
     } catch (error) {

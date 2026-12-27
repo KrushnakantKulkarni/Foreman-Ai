@@ -562,3 +562,70 @@ it('REV029 uses the authenticated boundary for validation rejection and malforme
     else Object.defineProperty(globalThis, 'window', { configurable: true, value: previousWindow })
   }
 })
+
+it('owner decision superseded by logout retains its request marker and is not replayed', async () => {
+  const guard = await import('../src/auth/mutationGuard.ts')
+  const demo = await import('../src/api/demo.ts')
+  const owner = { ...validUser, is_owner: true, id: '12345678-1234-1234-1234-123456789abc' }
+  const requestId = '12345678-1234-1234-1234-123456789abd', gate = deferred(), held = new Set()
+  let decisions = 0
+  lockStub = { async request(name, options, callback) {
+    if (options.ifAvailable) { if (held.has(name)) return callback(null); held.add(name); try { return await callback({ name }) } finally { held.delete(name) } }
+    return callback({ name })
+  } }
+  const previousWindow = globalThis.window
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: new EventTarget() })
+  try {
+    globalThis.fetch = async (url, options) => {
+      if (url === '/api/auth/refresh') return json({ access_token: 'token', token_type: 'bearer', expires_in: 900 })
+      if (url === '/api/auth/me') return json(owner)
+      if (url === '/api/auth/logout') return new Response(null, { status: 204 })
+      if (url === `/api/demo-requests/${requestId}/approve`) { decisions++; assert.equal(options.headers.get('Authorization'), 'Bearer token'); await gate.promise; return json({ id: requestId, status: 'approved' }) }
+      throw new Error('unexpected request')
+    }
+    renderProvider({ runEffects: true }); await flush()
+    const boundary = hookState.latestValue.request
+    const pending = guard.guardMutation(owner.id, `owner:${requestId}`, 'demo_approve', null, sent => { sent(); return demo.decideDemoRequest(boundary, requestId, 'approve') })
+    await flush(); const logout = hookState.latestValue.signOut(); gate.resolve()
+    await assert.rejects(pending, session.StaleAuthOperationError); await logout
+    assert.equal(decisions, 1); assert.equal(guard.operationState(owner.id, `owner:${requestId}`), 'blocked')
+  } finally {
+    if (previousWindow === undefined) delete globalThis.window
+    else Object.defineProperty(globalThis, 'window', { configurable: true, value: previousWindow })
+  }
+})
+
+it('owner revalidation blocks route reentry until authoritative identity resolves or fails', async () => {
+  const demo = await import('../src/api/demo.ts')
+  const owner = { ...validUser, is_owner: true, id: '12345678-1234-1234-1234-123456789abc' }
+  for (const fails of [false, true]) {
+    const gate = deferred(), entered = deferred()
+    let meCalls = 0, listCalls = 0
+    globalThis.fetch = async url => {
+      if (url === '/api/auth/refresh') return json({ access_token: 'token', token_type: 'bearer', expires_in: 900 })
+      if (url === '/api/auth/me') {
+        if (++meCalls === 1) return json(owner)
+        entered.resolve()
+        await gate.promise
+        if (fails) throw new TypeError('identity unavailable')
+        return json({ ...owner, is_owner: false })
+      }
+      if (url.startsWith('/api/demo-requests?')) { listCalls++; return json({ code: 'owner_required' }, 403) }
+      throw new Error('unexpected request')
+    }
+    renderProvider({ runEffects: true }); await flush()
+    const ownerSession = hookState.latestValue
+    await assert.rejects(demo.listDemoRequests(ownerSession.request), error => error.problem?.code === 'owner_required')
+    const revalidation = ownerSession.revalidateOwner()
+    await entered.promise
+    assert.equal(hookState.latestValue.state.status, 'initializing')
+    await assert.rejects(demo.listDemoRequests(ownerSession.request), session.StaleAuthOperationError)
+    await assert.rejects(demo.listDemoRequests(hookState.latestValue.request), session.StaleAuthOperationError)
+    gate.resolve()
+    await revalidation
+    const finalState = hookState.latestValue.state
+    assert.equal(finalState.status, fails ? 'unavailable' : 'authenticated')
+    if (!fails) assert.equal(finalState.user.is_owner, false)
+    assert.equal(listCalls, 1)
+  }
+})

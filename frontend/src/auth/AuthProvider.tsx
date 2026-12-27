@@ -217,7 +217,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return promise
   }, [])
 
-  const reloadUser = useCallback(async () => {
+  const reloadUser = useCallback(async (expectedIdentity?: string) => {
     const current = authGeneration
     const token = accessToken
     const tokenEpoch = accessTokenEpoch
@@ -229,6 +229,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       const user = await me(token)
       if (authGeneration !== current) return
+      if (expectedIdentity !== undefined && user.id !== expectedIdentity) { setAnonymous(); return }
       if (!isCurrent() || hasUnconfirmedLogout() || getSessionEpoch() !== tokenEpoch) {
         setAnonymous()
         return
@@ -253,6 +254,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (!isCurrent() || hasUnconfirmedLogout() || getSessionEpoch() !== refreshed.epoch) {
           throw new StaleAuthOperationError()
         }
+        if (expectedIdentity !== undefined && user.id !== expectedIdentity) throw new StaleAuthOperationError()
         accessToken = refreshed.token
         accessTokenEpoch = refreshed.epoch
         accessIdentity = user.id
@@ -268,6 +270,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const generation = authGeneration
   const identity = state.status === 'authenticated' ? state.user.id : null
+  const revalidateOwner = useCallback(async () => {
+    if (identity === null || generation !== authGeneration || identity !== accessIdentity || !mounted.current) return
+    ++authGeneration
+    setState({ status: 'initializing' })
+    await reloadUser(identity)
+  }, [generation, identity, reloadUser])
   const request = useCallback<AuthenticatedRequest>(async (path, options, spec) => {
     let token = accessToken
     let epoch = accessTokenEpoch
@@ -331,7 +339,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [generation, identity, setAnonymous, setUnavailable])
 
-  const value = useMemo(() => ({ state, request, register: (body: RegisterRequest, signal?: AbortSignal) => register(body, signal), signIn, signOut, reloadUser }), [state, request, signIn, signOut, reloadUser])
+  const value = useMemo(() => ({ state, request, register: (body: RegisterRequest, signal?: AbortSignal) => register(body, signal), signIn, signOut, reloadUser: () => reloadUser(), revalidateOwner }), [state, request, signIn, signOut, reloadUser, revalidateOwner])
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
 }
 
