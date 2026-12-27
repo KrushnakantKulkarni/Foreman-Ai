@@ -11,7 +11,7 @@ function RequestDemoPage() {
   const [busy, setBusy] = useState(false); const [accepted, setAccepted] = useState(false); const [error, setError] = useState('')
   const [fields, setFields] = useState<Record<string, string>>({})
   const submitLock = useRef(false)
-  const cooldown = useRetryCooldown()
+  const cooldown = useRetryCooldown('demo-request')
   async function submit(event: FormEvent) {
     event.preventDefault()
     if (submitLock.current || cooldown.isCoolingDown()) return

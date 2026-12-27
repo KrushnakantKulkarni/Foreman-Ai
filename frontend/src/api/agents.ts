@@ -1,6 +1,6 @@
 import { InvalidAgentIdentifierError } from './errors'
 import type { ResponseSpec } from './client'
-import { isAgentId, isAgentResponse, type AgentCreate, type AgentResponse, type AgentUpdate } from './contracts'
+import { isAgentId, isAgentResponse, normalizeId, type AgentCreate, type AgentResponse, type AgentUpdate } from './contracts'
 
 // The caller supplies the authenticated boundary; this module never handles tokens.
 export type AuthenticatedRequest = <T>(path: string, options: RequestInit, spec: ResponseSpec<T>) => Promise<T>
@@ -10,7 +10,7 @@ const agentPath = (id: string) => {
   if (!isAgentId(id)) {
     throw new InvalidAgentIdentifierError()
   }
-  return `/agents/${encodeURIComponent(id)}`
+  return `/agents/${encodeURIComponent(normalizeId(id))}`
 }
 
 export const listAgents = (request: AuthenticatedRequest, signal?: AbortSignal) =>

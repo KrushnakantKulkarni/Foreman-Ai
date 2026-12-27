@@ -16,7 +16,7 @@ function LoginPage() {
   const [unconfirmedLogout, setUnconfirmedLogout] = useState(() => hasUnconfirmedLogout())
   const [logoutConfirmed, setLogoutConfirmed] = useState(false)
   const submitLock = useRef(false)
-  const cooldown = useRetryCooldown()
+  const cooldown = useRetryCooldown('login')
   useEffect(() => subscribeLogoutStatus((unconfirmed) => {
     setUnconfirmedLogout(unconfirmed)
     setLogoutConfirmed(!unconfirmed)

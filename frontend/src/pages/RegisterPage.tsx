@@ -12,7 +12,7 @@ function RegisterPage() {
   const [error, setError] = useState(''); const [busy, setBusy] = useState(false)
   const [fields, setFields] = useState<Record<string, string>>({})
   const submitLock = useRef(false)
-  const cooldown = useRetryCooldown()
+  const cooldown = useRetryCooldown('register')
   async function submit(event: FormEvent) {
     event.preventDefault()
     if (submitLock.current || cooldown.isCoolingDown()) return

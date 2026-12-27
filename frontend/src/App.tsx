@@ -8,6 +8,7 @@ import LoginPage from './pages/LoginPage'
 import NotFoundPage from './pages/NotFoundPage'
 import RegisterPage from './pages/RegisterPage'
 import RequestDemoPage from './pages/RequestDemoPage'
+import { ConversationList, ConversationDetail } from './pages/Conversations'
 import { WorkspaceShell, AgentList, AgentDetail, AgentForm, WorkspaceNotFound } from './pages/Workspace'
 
 function App() {
@@ -24,6 +25,8 @@ function App() {
             <Route path="/workspace" element={<WorkspaceShell />}>
               <Route index element={<AgentList dashboard />} />
               <Route path="agents" element={<AgentList />} />
+              <Route path="conversations" element={<ConversationList />} />
+              <Route path="conversations/:threadId" element={<ConversationDetail />} />
               <Route path="agents/new" element={<AgentForm />} />
               <Route path="agents/:id" element={<AgentDetail />} />
               <Route path="agents/:id/edit" element={<AgentForm />} />

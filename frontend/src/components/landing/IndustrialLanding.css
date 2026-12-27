@@ -440,6 +440,9 @@
 }
 
 @media (max-width: 800px) {
+  .hero-governance-map .map-node text { font-size: 0.625rem; letter-spacing: 0.03em; }
+  .hero-governance-map .map-node .map-small { font-size: 0.5rem; letter-spacing: 0; }
+  .hero-governance-map .map-node--boundary text { font-size: 0.5625rem; letter-spacing: 0.02em; }
   .industrial-container, .industrial-nav__inner { width: min(var(--content-width), calc(100% - (2 * var(--layout-gutter-mobile)))); }
   .industrial-nav__inner { min-height: 4rem; gap: 1rem; }
   .industrial-nav__links, .industrial-nav__account, .industrial-nav__cta { display: none; }
