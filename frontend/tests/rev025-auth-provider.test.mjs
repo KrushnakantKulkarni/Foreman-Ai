@@ -499,3 +499,66 @@ describe('AuthProvider runtime lifecycle (REV025-01..05)', () => {
     assert.equal(session.hasUnconfirmedLogout(), false)
   })
 })
+
+it('REV029 preserves a document marker when logout supersedes an in-flight upload', async () => {
+  const guard = await import('../src/auth/mutationGuard.ts')
+  const documents = await import('../src/api/documents.ts')
+  const owner = { ...validUser, id: '12345678-1234-1234-1234-123456789abc' }
+  const gate = deferred(); let uploads = 0
+  const held = new Set()
+  lockStub = { async request(name, options, callback) {
+    if (options.ifAvailable) { if (held.has(name)) return callback(null); held.add(name); try { return await callback({ name }) } finally { held.delete(name) } }
+    return callback({ name })
+  } }
+  const previousWindow = globalThis.window
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: new EventTarget() })
+  try {
+    globalThis.fetch = async (url) => {
+      if (url === '/api/auth/refresh') return json({ access_token: 'token', token_type: 'bearer', expires_in: 900 })
+      if (url === '/api/auth/me') return json(owner)
+      if (url === '/api/auth/logout') return new Response(null, { status: 204 })
+      if (url === '/api/documents') { uploads++; await gate.promise; return json({ id: owner.id, filename: 'a.txt', content_type: 'text/plain', size_bytes: 1, chunk_count: 1, status: 'parsed', created_at: '2026-01-01', updated_at: '2026-01-01' }, 201) }
+      throw new Error(`unexpected ${url}`)
+    }
+    renderProvider({ runEffects: true }); await flush()
+    const boundary = hookState.latestValue.request
+    const pending = guard.guardDocumentMutation(owner.id, 'document_upload', undefined, sent => { sent(); return documents.uploadDocument(boundary, new File(['x'], 'a.txt')) })
+    await flush(); const logout = hookState.latestValue.signOut(); gate.resolve()
+    await assert.rejects(pending, session.StaleAuthOperationError); await logout
+    assert.equal(uploads, 1); assert.equal(guard.documentMutationState(owner.id, 'document_upload'), 'blocked')
+    assert.equal(guard.documentMutationState('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'document_upload'), 'ready')
+  } finally {
+    if (previousWindow === undefined) delete globalThis.window
+    else Object.defineProperty(globalThis, 'window', { configurable: true, value: previousWindow })
+  }
+})
+
+it('REV029 uses the authenticated boundary for validation rejection and malformed upload success', async () => {
+  const guard = await import('../src/auth/mutationGuard.ts')
+  const documents = await import('../src/api/documents.ts')
+  const owner = { ...validUser, id: '12345678-1234-1234-1234-123456789abc' }
+  let uploads = 0; let malformed = false
+  lockStub = { async request(name, options, callback) { return callback(options.ifAvailable ? { name } : undefined) } }
+  const previousWindow = globalThis.window
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: new EventTarget() })
+  try {
+    globalThis.fetch = async (url, options) => {
+      if (url === '/api/auth/refresh') return json({ access_token: 'token', token_type: 'bearer', expires_in: 900 })
+      if (url === '/api/auth/me') return json(owner)
+      if (url === '/api/documents') {
+        uploads++; assert.equal(options.headers.get('Authorization'), 'Bearer token')
+        if (!malformed) return json({ code: 'invalid_document' }, 422)
+        return json({ id: owner.id, filename: 'a.txt', content_type: 'text/plain', size_bytes: 2, chunk_count: 1, status: 'parsed', created_at: '2026-01-01', updated_at: '2026-01-01' }, 201)
+      }
+      throw new Error(`unexpected ${url}`)
+    }
+    renderProvider({ runEffects: true }); await flush()
+    const attempt = () => guard.guardDocumentMutation(owner.id, 'document_upload', undefined, sent => { sent(); return documents.uploadDocument(hookState.latestValue.request, new File(['x'], 'a.txt')) })
+    await assert.rejects(attempt); assert.equal(guard.documentMutationState(owner.id, 'document_upload'), 'ready')
+    malformed = true; await assert.rejects(attempt); assert.equal(guard.documentMutationState(owner.id, 'document_upload'), 'blocked')
+    assert.equal(uploads, 2)
+  } finally {
+    if (previousWindow === undefined) delete globalThis.window
+    else Object.defineProperty(globalThis, 'window', { configurable: true, value: previousWindow })
+  }
+})

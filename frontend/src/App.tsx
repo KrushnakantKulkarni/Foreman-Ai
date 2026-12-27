@@ -8,6 +8,7 @@ import LoginPage from './pages/LoginPage'
 import NotFoundPage from './pages/NotFoundPage'
 import RegisterPage from './pages/RegisterPage'
 import RequestDemoPage from './pages/RequestDemoPage'
+import { KnowledgeList, KnowledgeDetail } from './pages/Knowledge'
 import { ConversationList, ConversationDetail } from './pages/Conversations'
 import { WorkspaceShell, AgentList, AgentDetail, AgentForm, WorkspaceNotFound } from './pages/Workspace'
 
@@ -25,6 +26,8 @@ function App() {
             <Route path="/workspace" element={<WorkspaceShell />}>
               <Route index element={<AgentList dashboard />} />
               <Route path="agents" element={<AgentList />} />
+              <Route path="knowledge-base" element={<KnowledgeList />} />
+              <Route path="knowledge-base/:documentId" element={<KnowledgeDetail />} />
               <Route path="conversations" element={<ConversationList />} />
               <Route path="conversations/:threadId" element={<ConversationDetail />} />
               <Route path="agents/new" element={<AgentForm />} />

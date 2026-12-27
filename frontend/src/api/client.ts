@@ -50,7 +50,7 @@ export async function request<T>(
   spec?: ResponseSpec<T>,
 ): Promise<T> {
   const headers = new Headers(options.headers)
-  if (options.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
+  if (options.body && !(typeof FormData !== 'undefined' && options.body instanceof FormData) && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
   if (token) headers.set('Authorization', `Bearer ${token}`)
   const response = await fetch(`${API}${path}`, { ...options, headers, credentials: 'include' })
   const requestId = response.headers.get('X-Request-ID') || undefined

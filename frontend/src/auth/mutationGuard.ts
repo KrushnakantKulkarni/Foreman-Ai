@@ -1,7 +1,7 @@
-﻿import { ApiError } from '../api/errors'
+import { ApiError } from '../api/errors'
 import { isAgentId, normalizeId } from '../api/contracts'
 
-type Operation = 'create' | 'invoke' | 'approve' | 'reject' | 'expire' | 'recover'
+type Operation = 'create' | 'invoke' | 'approve' | 'reject' | 'expire' | 'recover' | 'document_upload' | 'document_embed' | 'document_delete'
 export type OperationState = 'ready' | 'blocked' | 'unavailable'
 const prefix = 'foreman-operation-v1:'
 const recoveryPrefix = 'foreman-recovery-v1:'
@@ -12,8 +12,8 @@ export class OperationGuardError extends Error {
   constructor(message: string) { super(message); this.name = 'OperationGuardError' }
 }
 function storageKey(identity: string, scope: string): string {
-  if (!isAgentId(identity) || (scope !== 'creation' && !isAgentId(scope))) throw new OperationGuardError('Operation protection is unavailable. No request was sent.')
-  return `${prefix}${normalizeId(identity)}:${scope === 'creation' ? 'creation' : normalizeId(scope)}`
+  if (!isAgentId(identity) || (scope !== 'creation' && scope !== 'documents' && !isAgentId(scope))) throw new OperationGuardError('Operation protection is unavailable. No request was sent.')
+  return `${prefix}${normalizeId(identity)}:${scope === 'creation' || scope === 'documents' ? scope : normalizeId(scope)}`
 }
 function recoveryKey(identity: string, scope: string): string {
   if (!isAgentId(identity) || !isAgentId(scope)) throw new OperationGuardError('Operation protection is unavailable. No request was sent.')
@@ -33,7 +33,7 @@ export function operationState(identity: string, scope: string): OperationState 
     if (!locksAvailable()) return 'unavailable'
     const store = storage()
     if (store.getItem(storageKey(identity, scope)) !== null) return 'blocked'
-    if (scope !== 'creation' && store.getItem(recoveryKey(identity, scope)) !== null) return 'blocked'
+    if (isAgentId(scope) && store.getItem(recoveryKey(identity, scope)) !== null) return 'blocked'
     return 'ready'
   } catch { return 'unavailable' }
 }
@@ -49,6 +49,19 @@ export function subscribeOperations(callback: () => void): () => void {
 }
 export function invokeRetryScope(identity: string): string | null {
   return isAgentId(identity) ? `${retryPrefix}${normalizeId(identity)}:invoke` : null
+}
+export function documentRetryScope(identity: string): string | null {
+  return isAgentId(identity) ? `${retryPrefix}${normalizeId(identity)}:document-embed` : null
+}
+export function readDocumentRetryUntil(scopeKey: string | null): number {
+  if (!scopeKey || !locksAvailable()) throw new OperationGuardError('Embedding coordination is unavailable. No request was sent.')
+  try {
+    const raw = storage().getItem(scopeKey)
+    if (raw === null) return 0
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || !('retry_until' in parsed) || typeof parsed.retry_until !== 'number' || !Number.isFinite(parsed.retry_until)) throw new Error()
+    return parsed.retry_until
+  } catch { throw new OperationGuardError('Embedding coordination is unavailable. No request was sent.') }
 }
 export function publicRetryScope(operation: string): string {
   return `${retryPrefix}public:${operation}`
@@ -96,6 +109,20 @@ function rejected(error: unknown, operation: Operation): boolean {
   if (error.problem.code === 'concurrency_limit_exceeded') {
     return operation === 'invoke' && error.problem.status === 429
   }
+  if (operation === 'document_upload') {
+    const prePersistence: Record<string, number> = {
+      invalid_document: 422, empty_document: 422, invalid_filename: 422, invalid_multipart: 422,
+      unsupported_file_format: 415, unsupported_media_type: 415, file_too_large: 413,
+      request_too_large: 413, multipart_headers_too_large: 413, extraction_limit_exceeded: 422,
+      too_many_chunks: 422, encrypted_document: 422, page_limit_exceeded: 422, output_limit_exceeded: 422,
+    }
+    if (prePersistence[error.problem.code] === error.problem.status) return true
+  }
+  if ((operation === 'document_upload' || operation === 'document_delete') && ['demo_required', 'demo_expired'].includes(error.problem.code)) return error.problem.status === 403
+  if (operation === 'document_upload' && error.problem.code === 'document_quota_exceeded') return error.problem.status === 409
+  if (operation === 'document_upload' && error.problem.code === 'upload_capacity_exceeded') return error.problem.status === 429
+  if (operation === 'document_embed' && error.problem.code === 'embedding_capacity_exceeded') return error.problem.status === 429
+  if ((operation === 'document_embed' || operation === 'document_delete') && error.problem.code === 'document_not_found') return error.problem.status === 404
   return rejections[error.problem.code] === error.problem.status
 }
 export async function guardMutation<T>(identity: string, scope: string, operation: Operation, runId: string | null, action: (sent: () => void) => Promise<T>): Promise<T> {
@@ -115,7 +142,7 @@ export async function guardMutation<T>(identity: string, scope: string, operatio
       const marker = JSON.stringify({ operation, run_id: normalizedRunId })
       store.setItem(markerKey, marker)
       if (store.getItem(markerKey) !== marker) throw new Error()
-      if (operation !== 'recover' && scope !== 'creation' && store.getItem(recoveryKey(identity, scope)) !== null) {
+      if (operation !== 'recover' && isAgentId(scope) && store.getItem(recoveryKey(identity, scope)) !== null) {
         try { store.removeItem(markerKey) } catch { /* ignore */ }
         throw new OperationGuardError('An earlier recovery is unresolved. Refresh the authoritative state; another mutation is blocked.')
       }
@@ -139,5 +166,64 @@ export async function guardMutation<T>(identity: string, scope: string, operatio
       }
       announce()
     }
+  })
+}
+
+
+type DocumentOperation = 'document_upload' | 'document_embed' | 'document_delete'
+// Older tabs treat this compatibility flag as a blocking legacy marker.
+const documentCompatibility = JSON.stringify({ version: 2, scope: 'documents' })
+function documentKeys(identity: string, documentId?: string) {
+  if (!isAgentId(identity) || (documentId !== undefined && !isAgentId(documentId))) throw new OperationGuardError('Document coordination is unavailable. No request was sent.')
+  const base = `foreman-document-v2:${normalizeId(identity)}:`
+  return { lock: storageKey(identity, 'documents'), upload: `${base}upload`, embed: `${base}embed`, target: documentId === undefined ? null : `${base}document:${normalizeId(documentId)}` }
+}
+function documentBlocked(store: Storage, identity: string, operation: DocumentOperation, documentId?: string): boolean {
+  const keys = documentKeys(identity, documentId)
+  const legacy = store.getItem(keys.lock)
+  if (legacy !== null && legacy !== documentCompatibility) return true
+  if (operation === 'document_upload') return store.getItem(keys.upload) !== null
+  if (!keys.target || !documentId) throw new OperationGuardError('Document coordination is unavailable. No request was sent.')
+  if (store.getItem(keys.target) !== null) return true
+  const embedding = store.getItem(keys.embed)
+  if (embedding === null) return false
+  if (operation === 'document_embed') return true
+  try {
+    const parsed: unknown = JSON.parse(embedding)
+    if (!parsed || typeof parsed !== 'object' || !('operation' in parsed) || parsed.operation !== 'document_embed' || !('document_id' in parsed) || !isAgentId(parsed.document_id)) return true
+    return normalizeId(parsed.document_id) === normalizeId(documentId)
+  } catch { return true }
+}
+export function documentMutationState(identity: string, operation: DocumentOperation, documentId?: string): OperationState {
+  try {
+    if (!locksAvailable()) return 'unavailable'
+    return documentBlocked(storage(), identity, operation, documentId) ? 'blocked' : 'ready'
+  } catch { return 'unavailable' }
+}
+export async function guardDocumentMutation<T>(identity: string, operation: DocumentOperation, documentId: string | undefined, action: (sent: () => void) => Promise<T>): Promise<T> {
+  const keys = documentKeys(identity, documentId)
+  if (!locksAvailable() || (operation !== 'document_upload' && !keys.target)) throw new OperationGuardError('Document coordination is unavailable. No request was sent.')
+  const markerKey = operation === 'document_upload' ? keys.upload : operation === 'document_embed' ? keys.embed : keys.target!
+  return navigator.locks.request(keys.lock, { mode: 'exclusive', ifAvailable: true }, async lock => {
+    if (!lock) throw new OperationGuardError('Another tab is processing a document operation. No request was sent.')
+    const store = storage()
+    try {
+      if (documentBlocked(store, identity, operation, documentId)) throw new OperationGuardError('A conflicting document operation is unresolved. No request was sent.')
+      if (store.getItem(keys.lock) === null) {
+        store.setItem(keys.lock, documentCompatibility)
+        if (store.getItem(keys.lock) !== documentCompatibility) throw new Error()
+      }
+      const marker = JSON.stringify({ operation, ...(documentId ? { document_id: normalizeId(documentId) } : {}) })
+      store.setItem(markerKey, marker)
+      if (store.getItem(markerKey) !== marker) throw new Error()
+    } catch (error) {
+      if (error instanceof OperationGuardError) throw error
+      throw new OperationGuardError('Document coordination is unavailable. No request was sent.')
+    }
+    announce()
+    let sent = false; let clear = false
+    try { const result = await action(() => { sent = true }); clear = true; return result }
+    catch (error) { clear = !sent || rejected(error, operation); throw error }
+    finally { if (clear) { try { store.removeItem(markerKey) } catch { /* Keeping the marker blocks unsafe retries. */ } } announce() }
   })
 }
