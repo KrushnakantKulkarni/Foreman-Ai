@@ -12,6 +12,19 @@ export type CurrentUser = {
 }
 export type DemoRequest = { name: string; email: string; reason: string }
 export type DemoAccepted = { status: 'accepted' }
+export type AgentResponse = {
+  id: string
+  name: string
+  instructions: string
+  allowed_tools: string[]
+  created_at: string
+  updated_at: string
+}
+export type AgentCreate = Pick<AgentResponse, 'name' | 'instructions' | 'allowed_tools'>
+export type AgentUpdate = Partial<AgentCreate>
+export function isAgentId(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -19,6 +32,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0
+}
+
+export function isAgentResponse(value: unknown): value is AgentResponse {
+  return isRecord(value) &&
+    isAgentId(value.id) && isNonEmptyString(value.name) &&
+    isNonEmptyString(value.instructions) && Array.isArray(value.allowed_tools) &&
+    value.allowed_tools.every((tool: unknown) => typeof tool === 'string') &&
+    isNonEmptyString(value.created_at) && Number.isFinite(Date.parse(value.created_at)) &&
+    isNonEmptyString(value.updated_at) && Number.isFinite(Date.parse(value.updated_at))
 }
 
 function isEmailString(value: unknown): value is string {

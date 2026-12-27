@@ -1,11 +1,16 @@
 export type ApiProblem = { status: number; code?: string; requestId?: string; errors?: unknown; retryAfter?: number; message: string }
 
+export class InvalidAgentIdentifierError extends Error {
+  constructor() { super('Invalid agent identifier'); this.name = 'InvalidAgentIdentifierError' }
+}
+
 export class ApiError extends Error {
   readonly problem: ApiProblem
   constructor(problem: ApiProblem) { super(problem.message); this.problem = problem; this.name = 'ApiError' }
 }
 
 export function safeMessage(error: unknown): string {
+  if (error instanceof InvalidAgentIdentifierError) return 'Invalid agent identifier. Check the address and try again.'
   if (error instanceof Error && error.name === 'StaleAuthOperationError') {
     return 'This authentication request was superseded. Try again if needed.'
   }

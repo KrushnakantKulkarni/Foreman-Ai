@@ -131,7 +131,7 @@ let localEpoch = Math.max(0, readStoredEpoch() ?? 0)
 let localBoundary: { epoch: number; source: string } = { epoch: localEpoch, source: '' }
 let activeLogout: LogoutMarker | null = readLogoutMarker()
 let restorationBlocked = activeLogout !== null
-let refreshFlight: { promise: Promise<{ token: string; epoch: number }>; waiters: Array<() => boolean> } | null = null
+let refreshFlight: { promise: Promise<{ token: string; epoch: number; startedEpoch: number }>; waiters: Array<{ current: () => boolean; epoch?: number }> } | null = null
 let activeRefreshInLock = false
 let fallbackQueue: Promise<void> = Promise.resolve()
 const logoutStatusListeners = new Set<(unconfirmed: boolean) => void>()
@@ -365,17 +365,18 @@ function checkRefreshBlocked(): boolean {
   return false
 }
 
-export async function rotateAccessTokenWithEpoch(isCurrent: () => boolean): Promise<{ token: string; epoch: number }> {
+export async function rotateAccessTokenWithEpoch(isCurrent: () => boolean, expectedEpoch?: number): Promise<{ token: string; epoch: number }> {
   if (!hasWebLocks() || !hasPersistentCoordination()) throw new CoordinationUnavailableError()
   if (!isCurrent() || checkRefreshBlocked()) throw new StaleAuthOperationError()
   if (!refreshFlight) {
-    const waiters: Array<() => boolean> = [isCurrent]
-    const hasCurrentWaiter = () => !checkRefreshBlocked() && waiters.some((check) => check())
+    const waiters = [{ current: isCurrent, epoch: expectedEpoch }]
+    const hasCurrentWaiter = () => !checkRefreshBlocked() && waiters.some((waiter) => waiter.current())
     const promise = navigator.locks.request('foreman-cookie-auth', { mode: 'exclusive' }, async () => {
       // Fail closed if persistent coordination disappeared while waiting for the lock.
       if (!hasWebLocks() || !hasPersistentCoordination()) throw new CoordinationUnavailableError()
       // Recheck persistent logout markers inside the lock even if BroadcastChannel is delayed.
-      if (!hasCurrentWaiter()) throw new StaleAuthOperationError()
+      const startedEpoch = getSessionEpoch()
+      if (!hasCurrentWaiter() || !waiters.some((waiter) => waiter.current() && (waiter.epoch === undefined || waiter.epoch === startedEpoch))) throw new StaleAuthOperationError()
       activeRefreshInLock = true
       let result: Awaited<ReturnType<typeof refresh>>
       try {
@@ -389,15 +390,15 @@ export async function rotateAccessTokenWithEpoch(isCurrent: () => boolean): Prom
       publishSessionNotice('session-replaced', { epoch: mutationEpoch })
       if (!persisted) throw new CoordinationUnavailableError()
       if (!hasCurrentWaiter()) throw new StaleAuthOperationError()
-      return { token: result.access_token, epoch: mutationEpoch }
+      return { token: result.access_token, epoch: mutationEpoch, startedEpoch }
     }).finally(() => { refreshFlight = null })
     refreshFlight = { promise, waiters }
   } else {
-    refreshFlight.waiters.push(isCurrent)
+    refreshFlight.waiters.push({ current: isCurrent, epoch: expectedEpoch })
   }
   const rotated = await refreshFlight.promise
-  if (!isCurrent() || checkRefreshBlocked()) throw new StaleAuthOperationError()
-  return rotated
+  if (!isCurrent() || checkRefreshBlocked() || (expectedEpoch !== undefined && expectedEpoch !== rotated.startedEpoch)) throw new StaleAuthOperationError()
+  return { token: rotated.token, epoch: rotated.epoch }
 }
 
 export async function rotateAccessToken(isCurrent: () => boolean): Promise<string> {

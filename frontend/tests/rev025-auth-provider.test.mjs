@@ -189,6 +189,149 @@ beforeEach(() => {
 })
 
 describe('AuthProvider runtime lifecycle (REV025-01..05)', () => {
+  it('rejects a retained request callback after account replacement before dispatch', async () => {
+    let identity = validUser; let agentCalls = 0
+    globalThis.fetch = async (url) => {
+      if (url === '/api/auth/refresh' || url === '/api/auth/login') return json({ access_token: 'token', token_type: 'bearer', expires_in: 900 })
+      if (url === '/api/auth/me') return json(identity)
+      if (url === '/api/agents') { agentCalls++; return json([]) }
+      throw new Error('unexpected request')
+    }
+    renderProvider({ runEffects: true }); await flush()
+    const oldRequest = hookState.latestValue.request
+    identity = { ...validUser, id: 'u-2', email: 'second@example.com' }
+    await hookState.latestValue.signIn('second@example.com', 'password')
+    await assert.rejects(oldRequest('/agents', {}, { expectedStatus: 200, validate: Array.isArray }), session.StaleAuthOperationError)
+    assert.equal(agentCalls, 0)
+  })
+
+  it('does not dispatch a queued refresh after the shared epoch changes', async () => {
+    let refreshes = 0; const gate = deferred(); const entered = deferred()
+    globalThis.fetch = async (url) => {
+      if (url === '/api/auth/refresh') { refreshes++; return json({ access_token: 'token', token_type: 'bearer', expires_in: 900 }) }
+      if (url === '/api/auth/me') return json(validUser)
+      if (url === '/api/agents') return new Response(null, { status: 401 })
+      throw new Error('unexpected request')
+    }
+    renderProvider({ runEffects: true }); await flush()
+    const holding = session.withAuthLock(async () => { entered.resolve(); await gate.promise }, () => true)
+    await entered.promise
+    const pending = hookState.latestValue.request('/agents', {}, { expectedStatus: 200, validate: Array.isArray })
+    await flush(); session.advanceSharedEpoch(); gate.resolve(); await holding
+    await assert.rejects(pending, session.StaleAuthOperationError)
+    assert.equal(refreshes, 1)
+  })
+
+  it('coordinates a new request while refreshed identity is being validated', async () => {
+    let refreshes = 0; let reads = 0; const gate = deferred(); const entered = deferred()
+    globalThis.fetch = async (url) => {
+      if (url === '/api/auth/refresh') { refreshes++; return json({ access_token: `token-${refreshes}`, token_type: 'bearer', expires_in: 900 }) }
+      if (url === '/api/auth/me') { if (refreshes > 1) { entered.resolve(); await gate.promise } return json(validUser) }
+      if (url === '/api/agents') { reads++; return reads === 1 ? new Response(null, { status: 401 }) : json([]) }
+      throw new Error('unexpected request')
+    }
+    renderProvider({ runEffects: true }); await flush()
+    const request = hookState.latestValue.request
+    const first = request('/agents', {}, { expectedStatus: 200, validate: Array.isArray })
+    await entered.promise
+    assert.equal(hookState.latestValue.state.status, 'initializing')
+    const second = request('/agents', {}, { expectedStatus: 200, validate: Array.isArray })
+    gate.resolve(); await Promise.all([first, second])
+    assert.equal(refreshes, 2); assert.equal(reads, 3); assert.equal(hookState.latestValue.state.status, 'authenticated')
+  })
+
+  it('settles failed identity validation even after the initiating read is canceled', async () => {
+    let refreshes = 0; const gate = deferred(); const entered = deferred()
+    globalThis.fetch = async (url) => {
+      if (url === '/api/auth/refresh') { refreshes++; return json({ access_token: 'token', token_type: 'bearer', expires_in: 900 }) }
+      if (url === '/api/auth/me') { if (refreshes > 1) { entered.resolve(); await gate.promise; return json({ id: 'invalid' }) } return json(validUser) }
+      if (url === '/api/agents') return new Response(null, { status: 401 })
+      throw new Error('unexpected request')
+    }
+    renderProvider({ runEffects: true }); await flush()
+    const controller = new AbortController()
+    const pending = hookState.latestValue.request('/agents', { signal: controller.signal }, { expectedStatus: 200, validate: Array.isArray })
+    await entered.promise; controller.abort(); gate.resolve()
+    await assert.rejects(pending)
+    assert.equal(hookState.latestValue.state.status, 'unavailable')
+  })
+
+  it('hides protected state on a replacement notice during refresh and rejects a different identity', async () => {
+    let refreshes = 0; const gate = deferred(); const entered = deferred()
+    globalThis.fetch = async (url) => {
+      if (url === '/api/auth/refresh') { refreshes++; if (refreshes > 1) { entered.resolve(); await gate.promise } return json({ access_token: 'token', token_type: 'bearer', expires_in: 900 }) }
+      if (url === '/api/auth/me') return json(refreshes > 1 ? { ...validUser, id: 'u-2', email: 'second@example.com' } : validUser)
+      if (url === '/api/agents') return new Response(null, { status: 401 })
+      throw new Error('unexpected request')
+    }
+    renderProvider({ runEffects: true }); await flush()
+    const controller = new AbortController()
+    const pending = hookState.latestValue.request('/agents', { signal: controller.signal }, { expectedStatus: 200, validate: Array.isArray })
+    await entered.promise
+    peerChannel.postMessage({ type: 'session-replaced', source: 'other-tab', epoch: session.getSessionEpoch() + 1 })
+    assert.equal(hookState.latestValue.state.status, 'initializing')
+    controller.abort(); gate.resolve()
+    await assert.rejects(pending, session.StaleAuthOperationError)
+    assert.equal(hookState.latestValue.state.status, 'anonymous')
+  })
+
+  it('does not replay mutations after an ambiguous network failure', async () => {
+    let writes = 0; let refreshes = 0
+    globalThis.fetch = async (url) => {
+      if (url === '/api/auth/refresh') { refreshes++; return json({ access_token: 'token', token_type: 'bearer', expires_in: 900 }) }
+      if (url === '/api/auth/me') return json(validUser)
+      if (url === '/api/agents') { writes++; throw new TypeError('connection lost') }
+      throw new Error('unexpected request')
+    }
+    renderProvider({ runEffects: true }); await flush()
+    for (const method of ['POST', 'PATCH', 'DELETE']) {
+      await assert.rejects(hookState.latestValue.request('/agents', { method }, { expectedStatus: 204 }))
+    }
+    assert.equal(writes, 3); assert.equal(refreshes, 1)
+  })
+
+  it('stops after a second GET authentication rejection', async () => {
+    let reads = 0; let refreshes = 0
+    globalThis.fetch = async (url) => {
+      if (url === '/api/auth/refresh') { refreshes++; return json({ access_token: 'token', token_type: 'bearer', expires_in: 900 }) }
+      if (url === '/api/auth/me') return json(validUser)
+      if (url === '/api/agents') { reads++; return new Response(null, { status: 401 }) }
+      throw new Error('unexpected request')
+    }
+    renderProvider({ runEffects: true }); await flush()
+    await assert.rejects(hookState.latestValue.request('/agents', {}, { expectedStatus: 200, validate: Array.isArray }))
+    assert.equal(reads, 2); assert.equal(refreshes, 2); assert.equal(hookState.latestValue.state.status, 'anonymous')
+  })
+  it('replays a rejected GET once after identity-checked refresh and never replays mutations', async () => {
+    let refreshes = 0; let reads = 0; let writes = 0
+    globalThis.fetch = async (url, options) => {
+      if (url === '/api/auth/refresh') { refreshes++; return json({ access_token: `token-${refreshes}`, token_type: 'bearer', expires_in: 900 }) }
+      if (url === '/api/auth/me') return json(validUser)
+      if (url === '/api/agents' && options.method === 'POST') { writes++; return new Response(null, { status: 401 }) }
+      if (url === '/api/agents') { reads++; return reads === 1 ? new Response(null, { status: 401 }) : json([]) }
+      throw new Error('unexpected request')
+    }
+    renderProvider({ runEffects: true }); await flush()
+    const result = await hookState.latestValue.request('/agents', {}, { expectedStatus: 200, validate: Array.isArray })
+    assert.deepEqual(result, []); assert.equal(reads, 2); assert.equal(refreshes, 2)
+    await assert.rejects(() => hookState.latestValue.request('/agents', { method: 'POST', body: '{}' }, { expectedStatus: 201 }))
+    assert.equal(writes, 1); assert.equal(refreshes, 2)
+  })
+
+  it('discards a protected read completed after logout', async () => {
+    const gate = deferred()
+    globalThis.fetch = async (url) => {
+      if (url === '/api/auth/refresh') return json({ access_token: 'token', token_type: 'bearer', expires_in: 900 })
+      if (url === '/api/auth/me') return json(validUser)
+      if (url === '/api/auth/logout') return new Response(null, { status: 204 })
+      if (url === '/api/agents') { await gate.promise; return json([]) }
+      throw new Error('unexpected request')
+    }
+    renderProvider({ runEffects: true }); await flush()
+    const pending = hookState.latestValue.request('/agents', {}, { expectedStatus: 200, validate: Array.isArray })
+    void hookState.latestValue.signOut(); gate.resolve()
+    await assert.rejects(pending, session.StaleAuthOperationError)
+  })
   it('StrictMode double-mount performs only one refresh and one /auth/me', async () => {
     let refreshCalls = 0
     let meCalls = 0

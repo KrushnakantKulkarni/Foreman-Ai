@@ -8,6 +8,7 @@ import LoginPage from './pages/LoginPage'
 import NotFoundPage from './pages/NotFoundPage'
 import RegisterPage from './pages/RegisterPage'
 import RequestDemoPage from './pages/RequestDemoPage'
+import { WorkspaceShell, AgentList, AgentDetail, AgentForm, WorkspaceNotFound } from './pages/Workspace'
 
 function App() {
   return (
@@ -18,7 +19,17 @@ function App() {
           <Route path="/login" element={<LoginPage />} />
           <Route path="/register" element={<RegisterPage />} />
           <Route path="/request-demo" element={<RequestDemoPage />} />
-          <Route element={<ProtectedRoute />}><Route path="/account" element={<AccountPage />} /></Route>
+          <Route element={<ProtectedRoute />}>
+            <Route path="/account" element={<AccountPage />} />
+            <Route path="/workspace" element={<WorkspaceShell />}>
+              <Route index element={<AgentList dashboard />} />
+              <Route path="agents" element={<AgentList />} />
+              <Route path="agents/new" element={<AgentForm />} />
+              <Route path="agents/:id" element={<AgentDetail />} />
+              <Route path="agents/:id/edit" element={<AgentForm />} />
+              <Route path="*" element={<WorkspaceNotFound />} />
+            </Route>
+          </Route>
           <Route path="*" element={<NotFoundPage />} />
         </Routes>
       </AuthProvider>

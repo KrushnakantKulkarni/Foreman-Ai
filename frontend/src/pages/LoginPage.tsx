@@ -6,6 +6,7 @@ import { useRetryCooldown } from '../components/public/useRetryCooldown'
 import { ApiError, safeMessage, validationFields } from '../api/errors'
 import { useAuth } from '../auth/useAuth'
 import { hasUnconfirmedLogout, subscribeLogoutStatus } from '../auth/session'
+import { returnPath } from '../auth/returnPath'
 
 function LoginPage() {
   const { signIn } = useAuth(); const navigate = useNavigate(); const location = useLocation()
@@ -30,7 +31,7 @@ function LoginPage() {
     if (Object.keys(invalid).length) { setFields(invalid); return }
     submitLock.current = true
     setBusy(true)
-    try { await signIn(email, password); const requested = (location.state as { from?: unknown } | null)?.from; navigate(requested === '/account' ? requested : '/account', { replace: true }) }
+    try { await signIn(email, password); const requested = (location.state as { from?: unknown } | null)?.from; navigate(returnPath(requested), { replace: true }) }
     catch (cause) { setError(safeMessage(cause)); setFields(validationFields(cause, ['email', 'password'])); if (cause instanceof ApiError && cause.problem.retryAfter) cooldown.start(cause.problem.retryAfter) }
     finally { submitLock.current = false; setBusy(false) }
   }
