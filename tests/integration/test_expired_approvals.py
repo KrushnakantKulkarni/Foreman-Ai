@@ -1,7 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import pytest
@@ -318,19 +318,30 @@ async def test_resume_admission_timeout_returns_504(db_session, client, monkeypa
     owner, tid, run_id, approval_ids = await _interrupted_pg_thread(db_session, monkeypatch)
 
     async def hang():
-        await asyncio.Event().wait()
+        from app.core.rate_limiter import active_timeout
+
+        deadline = active_timeout.get()
+        assert deadline is not None
+        deadline.reschedule(asyncio.get_running_loop().time())
+        await asyncio.sleep(0)
+        pytest.fail("The setup deadline did not cancel the request")
 
     cp = SimpleNamespace(setup=AsyncMock(side_effect=hang), close=AsyncMock(), saver=None)
-    monkeypatch.setattr(threads, "get_checkpointer", lambda: cp)
-    monkeypatch.setattr(execution, "EXECUTION_TIMEOUT_SECONDS", 0.1)
+    factory = Mock(return_value=cp)
+    monkeypatch.setattr(threads, "get_checkpointer", factory)
     headers = {"Authorization": f"Bearer {create_access_token(owner)}"}
-    r = await client.post(
-        f"/threads/{tid}/resume",
-        headers=headers,
-        json={"run_id": str(run_id), "approval_ids": [str(a) for a in approval_ids], "decision": True},
+    r = await asyncio.wait_for(
+        client.post(
+            f"/threads/{tid}/resume",
+            headers=headers,
+            json={"run_id": str(run_id), "approval_ids": [str(a) for a in approval_ids], "decision": True},
+        ),
+        timeout=5,
     )
     assert r.status_code == 504
     assert r.json()["code"] == "resume_timeout"
+    factory.assert_called_once_with()
+    cp.setup.assert_awaited_once()
     cp.close.assert_awaited_once()
 
 
@@ -599,43 +610,70 @@ async def test_resume_admission_cancellation_rolls_back_and_protects_committed_c
 
 
 async def test_cleanup_timeout_bounds_rollback_and_close(db_session, client, monkeypatch):
+    from app.documents.ingestion import cleanup_resource, resource_admission_blocked
+
     owner, tid, run_id, approval_ids = await _interrupted_pg_thread(db_session, monkeypatch)
     monkeypatch.setattr(execution, "CLEANUP_TIMEOUT_SECONDS", 0.1)
 
+    release, finished = asyncio.Event(), asyncio.Event()
+
     async def hang():
-        await asyncio.Event().wait()
+        await release.wait()
+        finished.set()
 
     # Hanging rollback during resume admission must stay bounded and preserve the error.
     async def fail_state(*args, **kwargs):
         raise asyncio.CancelledError()
 
     graph = SimpleNamespace(aget_state=fail_state)
-    fake_session = SimpleNamespace(rollback=AsyncMock(side_effect=hang))
+    fake_session = SimpleNamespace(info={}, rollback=AsyncMock(side_effect=hang))
     monkeypatch.setattr(ThreadRepository, "lock_owned_thread", AsyncMock(return_value=SimpleNamespace(run_id=run_id, agent_id=uuid4())))
     monkeypatch.setattr(AgentRepository, "get_by_id", AsyncMock(return_value=SimpleNamespace(allowed_tools=["send_email"])))
     monkeypatch.setattr(ThreadRepository, "compare_and_set_status", AsyncMock(return_value=True))
     fake_session.refresh = AsyncMock()
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(
-            execution.resume_thread(
-                fake_session, thread_id=tid, user_id=owner, run_id=run_id,
-                approval_ids=approval_ids, decision=True, graph=graph,
-            ),
-            timeout=2,
-        )
-    fake_session.rollback.assert_awaited_once()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(
+                execution.resume_thread(
+                    fake_session, thread_id=tid, user_id=owner, run_id=run_id,
+                    approval_ids=approval_ids, decision=True, graph=graph,
+                ),
+                timeout=2,
+            )
+        fake_session.rollback.assert_awaited_once()
+        assert resource_admission_blocked.is_set()
+        assert not finished.is_set()
+    finally:
+        release.set()
+        await asyncio.wait_for(finished.wait(), 2)
+
+    # Isolate the second failure scenario only after the fake rollback terminates.
+    resource_admission_blocked.clear()
+    release, finished = asyncio.Event(), asyncio.Event()
+
+    async def bounded_cleanup(action, resource, **kwargs):
+        return await cleanup_resource(action, resource, timeout=0.1, **kwargs)
+
+    monkeypatch.setattr(threads, "cleanup_resource", bounded_cleanup)
 
     # Hanging checkpointer.close() during expire endpoint cleanup must stay bounded.
     cp = SimpleNamespace(setup=AsyncMock(side_effect=TimeoutError), close=AsyncMock(side_effect=hang), saver=None)
     monkeypatch.setattr(threads, "get_checkpointer", lambda: cp)
     headers = {"Authorization": f"Bearer {create_access_token(owner)}"}
-    r = await asyncio.wait_for(
-        client.post(
-            f"/threads/{tid}/approvals/expire",
-            headers=headers,
-            json={"run_id": str(run_id), "approval_ids": [str(a) for a in approval_ids]},
-        ),
-        timeout=2,
-    )
-    assert r.status_code == 504
-    cp.close.assert_awaited_once()
+    try:
+        r = await asyncio.wait_for(
+            client.post(
+                f"/threads/{tid}/approvals/expire",
+                headers=headers,
+                json={"run_id": str(run_id), "approval_ids": [str(a) for a in approval_ids]},
+            ),
+            timeout=2,
+        )
+        assert r.status_code == 504
+        cp.setup.assert_awaited_once()
+        cp.close.assert_awaited_once()
+        assert resource_admission_blocked.is_set()
+        assert not finished.is_set()
+    finally:
+        release.set()
+        await asyncio.wait_for(finished.wait(), 2)

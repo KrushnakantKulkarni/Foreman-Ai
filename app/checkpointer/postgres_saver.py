@@ -3,36 +3,36 @@ LangGraph PostgresSaver wrapper for checkpointing agent execution state.
 """
 
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-from psycopg_pool import AsyncConnectionPool
+from psycopg import AsyncConnection
+from psycopg.rows import dict_row
 
 from app.core.config import settings
+from app.documents.ingestion import cleanup_resource
 
 
 class CheckpointerWrapper:
-    """Wrapper to manage the connection pool and AsyncPostgresSaver lifecycle."""
-    
+    """Own one connection for a saver that already serializes cursor access."""
+
     def __init__(self):
-        # Replace '+psycopg' with standard 'postgresql://' for psycopg_pool compatibility
-        conn_string = settings.database_url.replace("postgresql+psycopg://", "postgresql://")
-        
-        self.pool = AsyncConnectionPool(
-            conninfo=conn_string,
-            min_size=1,
-            max_size=10,
-            open=False,
-            kwargs={"autocommit": True},
-        )
-        self.saver = AsyncPostgresSaver(self.pool)
+        self.connection = None
+        self.saver = None
 
     async def setup(self) -> None:
-        """Open the pool and optionally initialize checkpoint tables."""
-        await self.pool.open()
+        if self.connection is None:
+            conn_string = settings.database_url.replace("postgresql+psycopg://", "postgresql://", 1)
+            self.connection = await AsyncConnection.connect(
+                conn_string, autocommit=True, row_factory=dict_row, prepare_threshold=None, connect_timeout=5,
+            )
+            self.saver = AsyncPostgresSaver(self.connection)
         if settings.checkpoint_auto_setup:
             await self.saver.setup()
 
     async def close(self) -> None:
-        """Close the connection pool."""
-        await self.pool.close()
+        if self.connection is not None:
+            await self.connection.close()
+            if not self.connection.closed:
+                raise OSError("Checkpoint connection remained open")
+            self.connection = None
 
 
 def get_checkpointer() -> CheckpointerWrapper:
@@ -44,8 +44,12 @@ def get_checkpointer() -> CheckpointerWrapper:
 
 async def setup_checkpointer() -> CheckpointerWrapper:
     """
-    Initialize checkpointer, open pool, and create checkpoint tables.
+    Open the checkpointer and optionally initialize checkpoint tables.
     """
     checkpointer = get_checkpointer()
-    await checkpointer.setup()
+    try:
+        await checkpointer.setup()
+    except BaseException:
+        await cleanup_resource(checkpointer.close, "checkpointer")
+        raise
     return checkpointer

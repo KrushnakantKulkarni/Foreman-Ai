@@ -463,9 +463,10 @@ async def test_automatic_rag_execution(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("audit_mode", [True], indirect=True)
 @pytest.mark.parametrize("case", ["provider-failure", "invalid-citation", "sql-failure", "empty",
-                                  "disable-query", "disable-synthesis"])
+                                  "disable-query", "disable-synthesis", "retrieval-close", "sql-and-close",
+                                  "query-meter-close", "synthesis-meter-close", "provider-and-checkpointer-close"])
 async def test_rag_http_accounts_available_usage_without_replay(
-    client, db_session, monkeypatch, audit_mode, case,
+    client, db_session, monkeypatch, audit_mode, case, mock_redis_admission,
 ):
     from types import SimpleNamespace
     import httpx
@@ -475,13 +476,22 @@ async def test_rag_http_accounts_available_usage_without_replay(
     from app.auth.tokens import create_access_token
     from app.db.models import FeatureFlag, IdempotencyKey
     from app.db.session import engine
-    from app.llm import anthropic_adapter, embeddings
+    from app.llm import anthropic_adapter, embeddings, metering
+    from app.core import rate_limiter
+    from app.documents.ingestion import resource_admission_blocked
     from tests.unit.test_embeddings import item, reply
 
     query = "PRIVATE_HTTP_RAG_QUERY_843"
     content = "PRIVATE_HTTP_DOCUMENT_192"
     secret = "PRIVATE_HTTP_PROVIDER_ERROR_672"
     credential = "test-only-private-embedding-key"
+    provider_failed = case in {"provider-failure", "provider-and-checkpointer-close"}
+    sql_failed = case in {"sql-failure", "sql-and-close"}
+    retrieval_close_failed = case in {"retrieval-close", "sql-and-close"}
+    cleanup_failed = retrieval_close_failed or case in {
+        "query-meter-close", "synthesis-meter-close", "provider-and-checkpointer-close",
+    }
+    unknown = provider_failed or cleanup_failed
     vector = [0.625] + [0] * 1535
     user = User(email=f"{uuid4()}@example.test", password_hash="test", is_owner=True)
     db_session.add(user)
@@ -518,8 +528,10 @@ async def test_rag_http_accounts_available_usage_without_replay(
         return next(responses)
 
     native = AsyncMock(side_effect=chat)
+    native_close = AsyncMock()
     monkeypatch.setattr(anthropic_adapter, "AsyncAnthropic",
-                        lambda **_: SimpleNamespace(messages=raw_resource(SimpleNamespace(create=native), "anthropic")))
+                        lambda **_: SimpleNamespace(messages=raw_resource(SimpleNamespace(create=native), "anthropic"),
+                                                    close=native_close))
     async def provide_embedding(**kwargs):
         assert engine.pool.checkedout() == 0
         if case == "disable-synthesis":
@@ -527,7 +539,7 @@ async def test_rag_http_accounts_available_usage_without_replay(
         return reply([item(0, vector)], {"prompt_tokens": 11})
 
     embed = AsyncMock(side_effect=provide_embedding)
-    if case == "provider-failure":
+    if provider_failed:
         embed.side_effect = APIError(
             secret, httpx.Request("POST", "https://example.invalid"), body=None,
         )
@@ -541,6 +553,32 @@ async def test_rag_http_accounts_available_usage_without_replay(
     monkeypatch.setattr(settings, "llm_provider", "anthropic")
     monkeypatch.setattr(settings, "llm_model", "claude-3-haiku")
 
+    def fail_close(resource):
+        original_close = resource.close
+
+        async def close():
+            await original_close()
+            raise OSError(secret)
+
+        resource.close = close
+        return resource
+
+    if retrieval_close_failed:
+        make_session = threads.AsyncSessionLocal
+        monkeypatch.setattr(threads, "AsyncSessionLocal", lambda: fail_close(make_session()))
+    if case in {"query-meter-close", "synthesis-meter-close"}:
+        make_session = metering.AsyncSessionLocal
+        session_index = iter(range(3))
+
+        def metering_session():
+            session = make_session()
+            return fail_close(session) if next(session_index) == (1 if case == "query-meter-close" else 2) else session
+
+        monkeypatch.setattr(metering, "AsyncSessionLocal", metering_session)
+    if case == "provider-and-checkpointer-close":
+        make_checkpointer = threads.get_checkpointer
+        monkeypatch.setattr(threads, "get_checkpointer", lambda: fail_close(make_checkpointer()))
+
     headers = {"Authorization": f"Bearer {create_access_token(user_id)}",
                "Idempotency-Key": "failed-rag-http"}
     path = f"/threads/{thread_id}/invoke"
@@ -548,7 +586,7 @@ async def test_rag_http_accounts_available_usage_without_replay(
     def fail_retrieval(conn, cursor, statement, parameters, context, executemany):
         return ("SELECT 1 / 0", {}) if "FROM documents d" in statement else (statement, parameters)
 
-    if case == "sql-failure":
+    if sql_failed:
         event.listen(engine.sync_engine, "before_cursor_execute", fail_retrieval, retval=True)
     try:
         async with httpx.AsyncClient(
@@ -558,25 +596,33 @@ async def test_rag_http_accounts_available_usage_without_replay(
             response = await http.post(path, headers=headers, json=payload)
             assert response.status_code == {
                 "provider-failure": 503, "sql-failure": 503, "invalid-citation": 500, "empty": 200,
-                "disable-query": 503, "disable-synthesis": 503,
+                "disable-query": 503, "disable-synthesis": 503, "retrieval-close": 503, "sql-and-close": 503,
+                "query-meter-close": 503, "synthesis-meter-close": 503, "provider-and-checkpointer-close": 503,
             }[case]
             if case.startswith("disable-"):
                 assert response.json()["code"] == "invokes_disabled"
-            if case in {"provider-failure", "sql-failure"}:
-                code = "provider" if case == "provider-failure" else "database"
+            if provider_failed or sql_failed:
+                code = "provider" if provider_failed else "database"
                 assert response.json()["code"] == f"knowledge_search_{code}_failed"
+            elif cleanup_failed:
+                assert response.json()["code"] == "resource_cleanup_unconfirmed"
             assert secret not in response.text and credential not in response.text
             replay = await http.post(path, headers=headers, json=payload)
             if case == "empty":
                 assert response.json()["sources"] == []
                 assert replay.status_code == 200 and replay.json() == response.json()
             else:
-                assert (replay.status_code, replay.json()["code"]) == (409, "idempotency_outcome_unknown" if case == "provider-failure" else "idempotency_failed")
+                assert (replay.status_code, replay.json()["code"]) == (409, "idempotency_outcome_unknown" if unknown else "idempotency_failed")
     finally:
-        if case == "sql-failure":
+        if sql_failed:
             event.remove(engine.sync_engine, "before_cursor_execute", fail_retrieval)
 
-    assert native.await_count == (2 if case == "invalid-citation" else 1)
+    assert native.await_count == (2 if case in {"invalid-citation", "synthesis-meter-close"} else 1)
+    assert native_close.await_count == (2 if case == "disable-synthesis" else native.await_count)
+    assert resource_admission_blocked.is_set() is cleanup_failed
+    releases = [command for command in mock_redis_admission.await_args_list
+                if command.args[1] == rate_limiter.RELEASE_LEASE_SCRIPT]
+    assert len(releases) == (0 if cleanup_failed else 1)
     assert [tool["name"] for tool in native.await_args_list[0].kwargs["tools"]] == ["search_knowledge_base"]
     if case == "invalid-citation":
         assert "tools" not in native.await_args_list[1].kwargs
@@ -590,7 +636,7 @@ async def test_rag_http_accounts_available_usage_without_replay(
     usage = (await db_session.scalars(select(UsageLog).where(
         UsageLog.user_id == user_id, UsageLog.provider == "openai",
     ))).all()
-    if case in {"provider-failure", "disable-query"}:
+    if provider_failed or retrieval_close_failed or case == "disable-query":
         assert usage == []
     else:
         from decimal import Decimal
@@ -607,7 +653,7 @@ async def test_rag_http_accounts_available_usage_without_replay(
         assert record.status == "completed" and record.response_body == response.json()
     else:
         assert (thread.status, thread.execution_outcome, thread.execution_error_code) == (
-            "blocked", "outcome_unknown" if case == "provider-failure" else "failed", "execution_failed",
+            "blocked", "outcome_unknown" if unknown else "failed", "execution_failed",
         )
         assert record.status == thread.execution_outcome and record.response_body is None
     assert record.run_id == thread.run_id
@@ -617,8 +663,8 @@ async def test_rag_http_accounts_available_usage_without_replay(
     ).order_by(BudgetReservation.created_at))).all()
     expected = [("chat", "settled")]
     if case != "disable-query":
-        expected.append(("query", "reserved" if case == "provider-failure" else "settled"))
-    if case == "invalid-citation":
+        expected.append(("query", "reserved" if provider_failed else "settled"))
+    if case in {"invalid-citation", "synthesis-meter-close"}:
         expected.append(("synthesis", "settled"))
     assert [(row.operation_kind, row.status) for row in ledger] == expected
     assert all(row.user_id == user_id and row.operation_index == 0 for row in ledger)
@@ -640,7 +686,9 @@ async def test_rag_http_accounts_available_usage_without_replay(
     path, = set(directory.glob("*.jsonl")) - before
     action, = [row for row in map(json.loads, path.read_text(encoding="utf-8").splitlines())
                if row.get("event_type") == "ACTION_RECORD"]
-    assert (action["output_hash"] is None) == (case in {"provider-failure", "sql-failure", "disable-query"})
+    assert (action["output_hash"] is None) == (
+        provider_failed or sql_failed or retrieval_close_failed or case in {"disable-query", "query-meter-close"}
+    )
 
 
 @pytest.mark.asyncio

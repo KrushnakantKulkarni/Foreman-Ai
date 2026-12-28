@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 import structlog
-from fastapi import FastAPI
+from fastapi import Depends, Request
 
 from app.api.middleware import csrf_middleware, request_id_middleware
 from app.core.observability import (
@@ -18,6 +18,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.db.session import engine
 from app.core.redis_client import RedisUnavailable, redis_command
 from app.core.errors import problem_response
+from app.core.maintenance import MaintenanceRefused, maintenance_lock, require_worker, verify_worker
+from app.documents.ingestion import drain_cleanup, cleanup_resource, resource_admission_blocked, retain_resource_admission
 from app.core.cors import configure_cors
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.tools.audit import initialize_audit
@@ -46,15 +48,28 @@ async def lifespan(app: FastAPI):
     logger = structlog.get_logger()
     logger.info("app_starting", environment=settings.environment)
     
-    initialize_audit()
-
-    initialize_observability()
-
     try:
-        yield
-    finally:
-        shutdown_observability()
-    
+        async with maintenance_lock() as lock:
+            initialize_audit()
+            initialize_observability()
+            app.state.maintenance_lock = lock
+            try:
+                yield
+            finally:
+                app.state.maintenance_lock = None
+                try:
+                    shutdown_observability()
+                finally:
+                    drained = await drain_cleanup()
+                    outstanding = engine.pool.checkedout()
+                    if outstanding or not drained:
+                        retain_resource_admission("database engine shutdown")
+                    await cleanup_resource(engine.dispose, "database engine shutdown")
+                    if outstanding or not drained:
+                        raise RuntimeError("Shutdown incomplete: resource termination requires external verification")
+    except (MaintenanceRefused, SQLAlchemyError, TimeoutError, OSError):
+        raise RuntimeError("PostgreSQL maintenance coordination unavailable") from None
+
     logger.info("app_shutting_down")
 
 
@@ -69,9 +84,9 @@ app = FastAPI(
 # 3. Register routes and middleware (MUST happen AFTER app is created)
 app.include_router(auth.router)
 app.include_router(agents_router.router)
-app.include_router(threads_router.router)
+app.include_router(threads_router.router, dependencies=[Depends(require_worker)])
 app.include_router(demo_requests.router)
-app.include_router(documents.router)
+app.include_router(documents.router, dependencies=[Depends(require_worker)])
 app.middleware("http")(csrf_middleware)
 app.middleware("http")(request_id_middleware)
 @app.exception_handler(StarletteHTTPException)
@@ -137,15 +152,20 @@ async def check_database():
 
 
 @app.get("/ready", tags=["Monitoring"])
-async def readiness_check():
+async def readiness_check(request: Request):
     try:
         async with asyncio.timeout(5):
+            if resource_admission_blocked.is_set():
+                raise MaintenanceRefused("worker cleanup unconfirmed")
             await check_database()
 
             if await redis_command("PING") != "PONG":
                 raise RedisUnavailable("Invalid Redis response")
+            await verify_worker(request)
+            if resource_admission_blocked.is_set():
+                raise MaintenanceRefused("worker cleanup unconfirmed")
 
-    except (SQLAlchemyError, RedisUnavailable, TimeoutError, OSError):
+    except (MaintenanceRefused, SQLAlchemyError, RedisUnavailable, TimeoutError, OSError):
         raise HTTPException(
             status_code=503,
             detail={"code": "dependencies_unavailable"},
@@ -154,7 +174,21 @@ async def readiness_check():
     return {"status": "ready"}
 
 # Outer CORS wrapper includes unhandled error responses.
-application = configure_cors(
+_cors_application = configure_cors(
     app,
     settings.cors_allowed_origins,
 )
+
+
+async def application(scope, receive, send):
+    try:
+        await _cors_application(scope, receive, send)
+    except Exception as exc:
+        if scope["type"] != "http":
+            raise
+        # Starlette re-raises after sending its error response. Uvicorn logs that exception.
+        structlog.get_logger().error(
+            "unhandled_request_failure", error_type=type(exc).__name__,
+            request_id=scope.get("state", {}).get("request_id"),
+        )
+        raise RuntimeError("Unhandled application request failure") from None

@@ -1,11 +1,12 @@
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
 from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import InMemorySaver
+from sqlalchemy import select
 
 from app.agents import execution
 from app.agents.graph import compile_agent_graph
@@ -14,9 +15,10 @@ from app.auth.tokens import create_access_token
 from app.checkpointer.postgres_saver import get_checkpointer
 from app.core import rate_limiter
 from app.core.config import settings
-from app.db.models import Agent, Thread, User
+from app.db.models import Agent, Approval, IdempotencyKey, Thread, User
 from app.db.repository import ThreadRepository
 from app.llm.models import LLMResponse, Usage
+from tests.integration.test_expired_approvals import _interrupted_pg_thread
 
 pytestmark = pytest.mark.asyncio
 
@@ -51,21 +53,37 @@ async def test_durable_failures_and_conservative_recovery(owned, setup_and_teard
     cp = SimpleNamespace(setup=AsyncMock(), close=AsyncMock(), saver=None)
     monkeypatch.setattr(threads, "get_checkpointer", lambda: cp)
     monkeypatch.setattr(threads, "compile_agent_graph", lambda *_, **__: graph)
-    monkeypatch.setattr(execution, "EXECUTION_TIMEOUT_SECONDS", .1 if mode == "timeout" else 10)
+    timer = None
+    if mode == "timeout":
+        from tests.integration.test_human_approval import _staged_execution_timeout
+
+        timer = _staged_execution_timeout(monkeypatch)
+    else:
+        monkeypatch.setattr(execution, "EXECUTION_TIMEOUT_SECONDS", 10)
     headers = {"Authorization": f"Bearer {create_access_token(owner)}"}
     async with setup_and_teardown_db() as session:
         task = asyncio.create_task(execution.invoke_thread(session, thread_id=tid, user_id=owner, message="Hello", graph=graph))
-        await asyncio.wait_for(entered.wait(), 3)
-        if mode != "failure":
-            async with setup_and_teardown_db() as other:
-                active = await other.get(Thread, tid)
-                run_id = active.run_id
-            response = await client.post(f"/threads/{tid}/recover", headers=headers, json={"run_id": str(run_id)})
-            assert response.status_code == 409
-        if mode == "cancel":
-            task.cancel()
-        with pytest.raises((RuntimeError, TimeoutError, asyncio.CancelledError)):
-            await task
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            if mode != "failure":
+                async with setup_and_teardown_db() as other:
+                    active = await other.get(Thread, tid)
+                    assert active.status == "running"
+                    run_id = active.run_id
+                response = await client.post(f"/threads/{tid}/recover", headers=headers, json={"run_id": str(run_id)})
+                assert response.status_code == 409
+            if timer is not None:
+                timer.reschedule(asyncio.get_running_loop().time())
+            if mode == "cancel":
+                task.cancel()
+            with pytest.raises((RuntimeError, TimeoutError, asyncio.CancelledError)):
+                await task
+            if timer is not None:
+                assert timer.expired()
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
     # Read with a fresh session, as after restart.
     async with setup_and_teardown_db() as other:
         row = await other.get(Thread, tid)
@@ -158,7 +176,15 @@ async def test_run_scoped_transitions_and_safe_recovery(owned, setup_and_teardow
 async def test_nested_invoke_timeout_classified_as_timeout(owned, setup_and_teardown_db, client, monkeypatch):
     owner, tid = owned
     async def slow_provider(request):
-        await asyncio.Event().wait()
+        async with setup_and_teardown_db() as observer:
+            running = await observer.get(Thread, tid)
+            assert running.user_id == owner
+            assert running.status == "running" and running.run_id is not None
+        deadline = rate_limiter.active_timeout.get()
+        assert deadline is not None
+        deadline.reschedule(asyncio.get_running_loop().time())
+        await asyncio.sleep(0)
+        pytest.fail("The active invoke deadline did not cancel execution")
     gateway = AsyncMock()
     gateway.chat.side_effect = slow_provider
     graph = compile_agent_graph(InMemorySaver(), gateway=gateway, model="mock")
@@ -170,10 +196,14 @@ async def test_nested_invoke_timeout_classified_as_timeout(owned, setup_and_tear
     monkeypatch.setattr(settings, "openai_api_key", "test-key")
     monkeypatch.setattr(settings, "llm_provider", "openai")
     monkeypatch.setattr(settings, "llm_model", "mock")
-    monkeypatch.setattr(rate_limiter, "INVOKE_TIMEOUT_SECONDS", 0.1)
-    monkeypatch.setattr(execution, "EXECUTION_TIMEOUT_SECONDS", 10)
     headers = {"Authorization": f"Bearer {create_access_token(owner)}"}
-    response = await client.post(f"/threads/{tid}/invoke", headers=headers, json={"message": "Hello"})
+    response = await asyncio.wait_for(
+        client.post(f"/threads/{tid}/invoke", headers=headers, json={"message": "Hello"}),
+        timeout=5,
+    )
+    gateway.chat.assert_awaited_once()
+    cp.setup.assert_awaited_once()
+    cp.close.assert_awaited_once()
     assert response.status_code == 504
     assert response.json()["code"] == "invoke_timeout"
     async with setup_and_teardown_db() as session:
@@ -181,46 +211,71 @@ async def test_nested_invoke_timeout_classified_as_timeout(owned, setup_and_tear
         assert (row.status, row.execution_outcome, row.execution_error_code) == ("blocked", "failed", "execution_timeout")
 
 
-async def test_resume_http_timeout_returns_504(owned, setup_and_teardown_db, client, monkeypatch):
-    owner, tid = owned
-    run_id = uuid4()
-    async with setup_and_teardown_db() as session:
-        repo = ThreadRepository()
-        assert await repo.acquire(session, id=tid, user_id=owner, run_id=run_id)
-        assert await repo.compare_and_set_status(
-            session, id=tid, user_id=owner, run_id=run_id,
-            expected_status="running", new_status="waiting_approval", outcome="waiting_approval",
-        )
-        await session.commit()
+async def _expire_resume_deadline(*_):
+    deadline = rate_limiter.active_timeout.get()
+    assert deadline is not None
+    deadline.reschedule(asyncio.get_running_loop().time())
+    await asyncio.sleep(0)  # Deliver the route's cancellation at this boundary.
+    pytest.fail("The active resume deadline did not cancel the request")
 
-    async def slow_resume(*args, **kwargs):
-        async with execution.execution_lifecycle(
-            args[0], thread_id=kwargs["thread_id"], user_id=kwargs["user_id"],
-            run_id=kwargs["run_id"], uncertain=kwargs["decision"],
-        ):
-            assert await ThreadRepository().compare_and_set_status(
-                args[0], id=kwargs["thread_id"], user_id=kwargs["user_id"],
-                run_id=kwargs["run_id"], expected_status="waiting_approval",
-                new_status="running", outcome="running",
-            )
-            await args[0].commit()
-            await asyncio.Event().wait()
 
-    cp = SimpleNamespace(setup=AsyncMock(), close=AsyncMock(), saver=None)
-    monkeypatch.setattr(threads, "get_checkpointer", lambda: cp)
-    monkeypatch.setattr(threads, "compile_agent_graph", lambda _: SimpleNamespace())
-    monkeypatch.setattr(execution, "resume_thread", slow_resume)
-    monkeypatch.setattr(execution, "EXECUTION_TIMEOUT_SECONDS", 0.1)
+async def test_resume_http_timeout_returns_504(db_session, setup_and_teardown_db, client, monkeypatch):
+    owner, tid, run_id, approval_ids = await _interrupted_pg_thread(db_session, monkeypatch)
+
+    async def timeout_after_claim(**_):
+        async with setup_and_teardown_db() as observer:
+            thread = await observer.get(Thread, tid)
+            approval = await observer.get(Approval, approval_ids[0])
+            assert (thread.run_id, thread.status) == (run_id, "running")
+            assert approval.status == "approved" and approval.execution_started_at is not None
+            assert approval.executed_at is None
+        await _expire_resume_deadline()
+
+    tool_execution = AsyncMock(side_effect=timeout_after_claim)
+    monkeypatch.setattr(execution, "execute_audited", tool_execution)
     headers = {"Authorization": f"Bearer {create_access_token(owner)}"}
     response = await client.post(
         f"/threads/{tid}/resume", headers=headers,
-        json={"run_id": str(run_id), "approval_ids": [str(uuid4())], "decision": True},
+        json={"run_id": str(run_id), "approval_ids": [str(approval_ids[0])], "decision": True},
     )
+    tool_execution.assert_awaited_once()
     assert response.status_code == 504
     assert response.json()["code"] == "resume_timeout"
     async with setup_and_teardown_db() as session:
         row = await session.get(Thread, tid)
+        assert row.run_id == run_id
         assert (row.status, row.execution_outcome, row.execution_error_code) == ("blocked", "outcome_unknown", "execution_timeout")
+        approval = await session.get(Approval, approval_ids[0])
+        assert approval.execution_started_at is not None and approval.executed_at is None
+
+
+async def test_resume_http_timeout_before_claim(db_session, setup_and_teardown_db, client, monkeypatch):
+    owner, tid, run_id, approval_ids = await _interrupted_pg_thread(db_session, monkeypatch)
+    admission = AsyncMock(side_effect=_expire_resume_deadline)
+    monkeypatch.setattr(threads, "require_demo_access", admission)
+    cp = SimpleNamespace(setup=AsyncMock(), close=AsyncMock(), saver=None)
+    factory = Mock(return_value=cp)
+    monkeypatch.setattr(threads, "get_checkpointer", factory)
+    headers = {"Authorization": f"Bearer {create_access_token(owner)}", "Idempotency-Key": str(uuid4())}
+    response = await client.post(
+        f"/threads/{tid}/resume", headers=headers,
+        json={"run_id": str(run_id), "approval_ids": [str(approval_ids[0])], "decision": True},
+    )
+    admission.assert_awaited_once()
+    factory.assert_not_called()
+    cp.setup.assert_not_awaited()
+    cp.close.assert_not_awaited()
+    assert response.status_code == 504
+    assert response.json()["code"] == "resume_timeout"
+    async with setup_and_teardown_db() as session:
+        row = await session.get(Thread, tid)
+        assert (row.run_id, row.status, row.execution_outcome, row.execution_error_code) == (
+            run_id, "waiting_approval", "waiting_approval", None,
+        )
+        approval = await session.get(Approval, approval_ids[0])
+        assert (approval.run_id, approval.status, approval.decided_at) == (run_id, "pending", None)
+        assert approval.execution_started_at is None and approval.executed_at is None
+        assert await session.scalar(select(IdempotencyKey.key_hash).where(IdempotencyKey.thread_id == tid)) is None
 
 
 async def test_interrupted_cleanup_fails_closed(owned, setup_and_teardown_db, client, monkeypatch):
@@ -239,7 +294,7 @@ async def test_interrupted_cleanup_fails_closed(owned, setup_and_teardown_db, cl
 
     monkeypatch.setattr(ThreadRepository, "compare_and_set_status", interrupted_cas)
     async with setup_and_teardown_db() as session:
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(RuntimeError, match="boom"):
             await execution.invoke_thread(session, thread_id=tid, user_id=owner, message="Hello", graph=graph)
     async with setup_and_teardown_db() as session:
         row = await session.get(Thread, tid)

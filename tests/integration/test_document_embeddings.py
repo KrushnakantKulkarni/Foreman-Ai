@@ -61,6 +61,36 @@ async def usage_tokens(session, user_id):
     return sorted(row.input_tokens for row in rows)
 
 
+async def test_unconfirmed_accounting_retains_embedding_capacity(client, db_session, sdk, monkeypatch):
+    from app.documents.ingestion import resource_admission_blocked
+    from app.llm import metering
+
+    user = await make_user(db_session)
+    target, other = await upload(db_session, user), await upload(db_session, user)
+
+    def metering_session():
+        session = AsyncSessionLocal()
+        close = session.close
+
+        async def missing_confirmation():
+            await close()
+            raise OSError("private metering detail")
+
+        session.close = missing_confirmation
+        return session
+
+    monkeypatch.setattr(metering, "AsyncSessionLocal", metering_session)
+    response = await embed(client, user, target)
+    assert (response.status_code, response.json()["code"]) == (503, "resource_cleanup_unconfirmed")
+    assert "private metering detail" not in response.text
+    assert resource_admission_blocked.is_set() and documents.embedding_slots._value == 1
+    assert (await state(target))[0].status == "ready"
+    assert (await embed(client, user, other)).json()["code"] == "resource_cleanup_unconfirmed"
+    assert (await state(other))[0].status == "parsed"
+    assert await usage_tokens(db_session, user) == [1000]
+    sdk[0].embeddings.create.assert_awaited_once()
+
+
 @pytest.mark.parametrize("lost", ["settlement_ack", "cleanup"])
 async def test_unconfirmed_settlement_stops_document(client, db_session, sdk, monkeypatch, lost):
     from sqlalchemy.ext.asyncio import AsyncSession

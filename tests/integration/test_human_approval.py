@@ -1935,6 +1935,23 @@ async def test_invoke_rechecks_history_after_initial_admission(
         await checkpointer.close()
 
 
+def _staged_execution_timeout(monkeypatch):
+    from types import SimpleNamespace
+    from app.agents import execution
+
+    timer = asyncio.timeout(None)
+
+    def timeout(seconds):
+        return timer if seconds == 0.1 else asyncio.timeout(seconds)
+
+    # Patch only this module's reference; other asyncio users retain their timers.
+    monkeypatch.setattr(execution, "asyncio", SimpleNamespace(
+        timeout=timeout, CancelledError=asyncio.CancelledError,
+    ))
+    monkeypatch.setattr(execution, "EXECUTION_TIMEOUT_SECONDS", 0.1)
+    return timer
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["timeout", "cancel"])
 @pytest.mark.parametrize("decision", [True, False])
@@ -1945,25 +1962,37 @@ async def test_resume_termination_preserves_claims(
     owner, tid = owned_thread
     graph, _, identity = interrupted_thread
     entered = asyncio.Event()
+    timer = _staged_execution_timeout(monkeypatch) if mode == "timeout" else None
 
     async def blocked_resume(**kwargs):
+        if timer is not None:
+            timer.reschedule(asyncio.get_running_loop().time() + 0.1)
         entered.set()
         await asyncio.Event().wait()
 
     monkeypatch.setattr(execution, "resume_interrupted_graph", blocked_resume)
-    monkeypatch.setattr(execution, "EXECUTION_TIMEOUT_SECONDS", .1 if mode == "timeout" else 10)
+    if mode == "cancel":
+        monkeypatch.setattr(execution, "EXECUTION_TIMEOUT_SECONDS", 10)
     async with setup_and_teardown_db() as session:
         task = asyncio.create_task(execution.resume_thread(
             session, thread_id=tid, user_id=owner, decision=decision, graph=graph, **identity,
         ))
-        await asyncio.wait_for(entered.wait(), 3)
-        if mode == "cancel":
-            task.cancel()
-        with pytest.raises((TimeoutError, asyncio.CancelledError)):
-            await task
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            if mode == "cancel":
+                task.cancel()
+            with pytest.raises(TimeoutError if mode == "timeout" else asyncio.CancelledError):
+                await task
+            if timer is not None:
+                assert timer.expired()
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
     async with setup_and_teardown_db() as session:
         thread = await session.get(Thread, tid)
         assert thread.status == "blocked"
+        assert thread.run_id == identity["run_id"]
         assert thread.execution_outcome == ("outcome_unknown" if decision else "failed")
         approval = await session.get(Approval, identity["approval_ids"][0])
         assert (approval.execution_started_at is not None) is decision
@@ -1972,3 +2001,74 @@ async def test_resume_termination_preserves_claims(
             await execution.resume_thread(
                 session, thread_id=tid, user_id=owner, decision=decision, graph=graph, **identity,
             )
+
+
+@pytest.mark.asyncio
+async def test_timeout_before_graph_resume_preserves_completed_claim(
+    setup_and_teardown_db, owned_thread, interrupted_thread, monkeypatch,
+):
+    from app.agents import execution
+
+    owner, tid = owned_thread
+    graph, _, identity = interrupted_thread
+    timer = _staged_execution_timeout(monkeypatch)
+    committed = asyncio.Event()
+    resume = AsyncMock(side_effect=AssertionError("graph resume must not execute"))
+    audited = AsyncMock(wraps=execution.execute_audited)
+    monkeypatch.setattr(execution, "resume_interrupted_graph", resume)
+    monkeypatch.setattr(execution, "execute_audited", audited)
+
+    async with setup_and_teardown_db() as session:
+        commit = session.commit
+        commits = 0
+
+        async def commit_then_stall():
+            nonlocal commits
+            await commit()
+            commits += 1
+            if commits == 2:
+                # The claim and simulated result are durable, but graph resume has not begun.
+                timer.reschedule(asyncio.get_running_loop().time() + 0.1)
+                committed.set()
+                await asyncio.Event().wait()
+
+        monkeypatch.setattr(session, "commit", commit_then_stall)
+        task = asyncio.create_task(execution.resume_thread(
+            session, thread_id=tid, user_id=owner, decision=True, graph=graph, **identity,
+        ))
+        try:
+            await asyncio.wait_for(committed.wait(), 3)
+            with pytest.raises(TimeoutError):
+                await task
+            assert timer.expired()
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    resume.assert_not_awaited()
+    audited.assert_awaited_once()
+    async with setup_and_teardown_db() as session:
+        thread = await session.get(Thread, tid)
+        assert thread.user_id == owner
+        assert thread.run_id == identity["run_id"]
+        assert thread.status == "blocked"
+        assert thread.execution_outcome == "outcome_unknown"
+        assert thread.execution_error_code == "execution_timeout"
+        approval = await session.get(Approval, identity["approval_ids"][0])
+        assert approval.run_id == identity["run_id"]
+        assert approval.status == "approved"
+        assert approval.execution_started_at is not None
+        assert approval.executed_at is not None
+        claim, completed = approval.execution_started_at, approval.executed_at
+        call = await session.get(ToolCall, approval.tool_call_id)
+        assert call.result["status"] == "mocked"
+        with pytest.raises(HTTPException) as captured:
+            await execution.resume_thread(
+                session, thread_id=tid, user_id=owner, decision=True, graph=graph, **identity,
+            )
+        assert captured.value.status_code == 409
+        await session.refresh(approval)
+        assert (approval.execution_started_at, approval.executed_at) == (claim, completed)
+    audited.assert_awaited_once()
+    resume.assert_not_awaited()

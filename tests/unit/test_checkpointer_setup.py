@@ -1,9 +1,12 @@
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from app.checkpointer.postgres_saver import CheckpointerWrapper
+from app.checkpointer import postgres_saver
 from app.core.config import settings
+from app.documents.ingestion import resource_admission_blocked
 
 
 @pytest.mark.asyncio
@@ -16,38 +19,64 @@ async def test_checkpoint_setup_respects_configuration(
     )
 
     wrapper = CheckpointerWrapper()
-    wrapper.pool = AsyncMock()
-    wrapper.saver = AsyncMock()
+    connection = object()
+    connect = AsyncMock(return_value=connection)
+    saver = AsyncMock()
+    factory = Mock(return_value=saver)
+    monkeypatch.setattr(postgres_saver, "AsyncConnection", SimpleNamespace(connect=connect))
+    monkeypatch.setattr(postgres_saver, "AsyncPostgresSaver", factory)
 
     await wrapper.setup()
 
-    wrapper.pool.open.assert_awaited_once()
+    connect.assert_awaited_once_with(settings.database_url.replace("postgresql+psycopg://", "postgresql://", 1),
+                                     autocommit=True, row_factory=postgres_saver.dict_row,
+                                     prepare_threshold=None, connect_timeout=5)
+    factory.assert_called_once_with(connection)
 
     if auto_setup:
-        wrapper.saver.setup.assert_awaited_once()
+        saver.setup.assert_awaited_once()
     else:
-        wrapper.saver.setup.assert_not_awaited()
+        saver.setup.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_checkpoint_setup_propagates_pool_failure():
+async def test_checkpoint_setup_propagates_connection_failure(monkeypatch):
     wrapper = CheckpointerWrapper()
-    wrapper.pool = AsyncMock()
-    wrapper.saver = AsyncMock()
-
-    wrapper.pool.open.side_effect = RuntimeError("pool failed")
-
-    with pytest.raises(RuntimeError, match="pool failed"):
+    monkeypatch.setattr(postgres_saver, "AsyncConnection",
+                        SimpleNamespace(connect=AsyncMock(side_effect=RuntimeError("connect failed"))))
+    factory = Mock()
+    monkeypatch.setattr(postgres_saver, "AsyncPostgresSaver", factory)
+    with pytest.raises(RuntimeError, match="connect failed"):
         await wrapper.setup()
-
-    wrapper.saver.setup.assert_not_awaited()
+    factory.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_checkpoint_close_closes_pool():
+@pytest.mark.parametrize("closed", [True, False])
+async def test_checkpoint_close_checks_connection(closed):
     wrapper = CheckpointerWrapper()
-    wrapper.pool = AsyncMock()
+    connection = SimpleNamespace(close=AsyncMock(), closed=closed)
+    wrapper.connection = connection
 
-    await wrapper.close()
+    if closed:
+        await wrapper.close()
+        assert wrapper.connection is None
+    else:
+        with pytest.raises(OSError, match="remained open"):
+            await wrapper.close()
+        assert wrapper.connection is connection
+    connection.close.assert_awaited_once()
 
-    wrapper.pool.close.assert_awaited_once()
+
+@pytest.mark.asyncio
+async def test_setup_failure_preserves_primary_with_unconfirmed_close(monkeypatch):
+    wrapper = CheckpointerWrapper()
+    connection = SimpleNamespace(close=AsyncMock(side_effect=OSError("private cleanup error")))
+    monkeypatch.setattr(postgres_saver, "get_checkpointer", lambda: wrapper)
+    monkeypatch.setattr(postgres_saver, "AsyncConnection",
+                        SimpleNamespace(connect=AsyncMock(return_value=connection)))
+    monkeypatch.setattr(postgres_saver, "AsyncPostgresSaver",
+                        lambda _: SimpleNamespace(setup=AsyncMock(side_effect=RuntimeError("setup failed"))))
+    with pytest.raises(RuntimeError, match="setup failed"):
+        await postgres_saver.setup_checkpointer()
+    assert resource_admission_blocked.is_set()

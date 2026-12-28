@@ -34,7 +34,7 @@ def _worker_script(tmp_path, body):
 
 def test_parent_validates_child_schema_and_output_bound(monkeypatch, tmp_path):
     spawn = subprocess.Popen
-    temporary_directory = pdf_parser.tempfile.TemporaryDirectory
+    temporary_directory = pdf_parser.tempfile.mkdtemp
     processes = []
 
     def track(*args, **kwargs):
@@ -43,10 +43,11 @@ def test_parent_validates_child_schema_and_output_bound(monkeypatch, tmp_path):
         return process
 
     monkeypatch.setattr(pdf_parser.subprocess, "Popen", track)
-    monkeypatch.setattr(pdf_parser.tempfile, "TemporaryDirectory",
+    monkeypatch.setattr(pdf_parser.tempfile, "mkdtemp",
                         lambda **kwargs: temporary_directory(dir=tmp_path, **kwargs))
     for body, expected in (
         ("sys.stdout.write('{broken')", "parser_unavailable"),
+        ("os._exit(7)", "parser_unavailable"),
         ("sys.stdout.write(json.dumps({'pages': [{'page': 2, 'text': 'bad'}]}))", "parser_unavailable"),
         ("sys.stdout.write(json.dumps({'pages': [{'page': 1, 'text': 'x' * 500001}]}))", "extraction_limit_exceeded"),
         ("sys.stdout.write('x' * 4194305)", "output_limit_exceeded"),
@@ -60,6 +61,56 @@ def test_parent_validates_child_schema_and_output_bound(monkeypatch, tmp_path):
         assert process.stdin.closed and process.stdout.closed
         assert directory.parent == tmp_path and not directory.exists()
     assert not list(tmp_path.glob("foreman-pdf-*"))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object runtime test")
+def test_stalled_reader_has_bounded_cleanup_and_keeps_storage(monkeypatch, tmp_path):
+    source = _worker_script(tmp_path, "sys.stdout.write('{}')")
+    monkeypatch.setattr(pdf_parser, "__file__", str(source))
+    monkeypatch.setattr(pdf_parser, "WALL_SECONDS", 0.5)
+    temporary_directory = pdf_parser.tempfile.mkdtemp
+    monkeypatch.setattr(pdf_parser.tempfile, "mkdtemp", lambda **kw: temporary_directory(dir=tmp_path, **kw))
+    release, pipe_closed = threading.Event(), threading.Event()
+    spawn = subprocess.Popen
+    processes = []
+
+    def stalled(*args, **kwargs):
+        child = spawn(*args, **kwargs)
+        pipe = child.stdout
+
+        class Reader:
+            @property
+            def closed(self):
+                return pipe.closed
+
+            def __enter__(self):
+                return self
+
+            def read(self, size):
+                if size != 1:
+                    assert release.wait(8)
+                return pipe.read(size)
+
+            def __exit__(self, *_):
+                pipe.close()
+                pipe_closed.set()
+
+        child.stdout = Reader()
+        processes.append((child, Path(kwargs["cwd"])))
+        return child
+
+    monkeypatch.setattr(pdf_parser.subprocess, "Popen", stalled)
+    try:
+        start = time.monotonic()
+        with pytest.raises(pdf_parser.PdfParserError, match="parser_timeout"):
+            pdf_parser.extract_pdf(b"%PDF-1.4\n%%EOF")
+        assert time.monotonic() - start < 5
+        child, directory = processes[0]
+        assert child.poll() is not None and child.stdin.closed
+        assert not child.stdout.closed and (directory / "input.pdf").is_file()
+    finally:
+        release.set()
+        assert pipe_closed.wait(2)
 
 
 def test_real_page_and_aggregate_character_limits():
@@ -85,8 +136,8 @@ async def test_repeated_upload_cancellation_reaps_worker(monkeypatch, tmp_path):
     original = pdf_parser.subprocess.Popen
     cleanup_entered = threading.Event()
     release_cleanup = threading.Event()
-    temporary_directory = pdf_parser.tempfile.TemporaryDirectory
-    monkeypatch.setattr(pdf_parser.tempfile, "TemporaryDirectory",
+    temporary_directory = pdf_parser.tempfile.mkdtemp
+    monkeypatch.setattr(pdf_parser.tempfile, "mkdtemp",
                         lambda **kwargs: temporary_directory(dir=tmp_path, **kwargs))
 
     def tracked(*args, **kwargs):
@@ -147,8 +198,8 @@ def test_timeout_terminates_reaps_and_cleans(monkeypatch, tmp_path):
     script = _worker_script(tmp_path, "time.sleep(10)")
     monkeypatch.setattr(pdf_parser, "__file__", str(script))
     monkeypatch.setattr(pdf_parser, "WALL_SECONDS", 0.25)
-    temporary_directory = pdf_parser.tempfile.TemporaryDirectory
-    monkeypatch.setattr(pdf_parser.tempfile, "TemporaryDirectory",
+    temporary_directory = pdf_parser.tempfile.mkdtemp
+    monkeypatch.setattr(pdf_parser.tempfile, "mkdtemp",
                         lambda **kwargs: temporary_directory(dir=tmp_path, **kwargs))
     start = time.monotonic()
     with pytest.raises(pdf_parser.PdfParserError) as exc:
@@ -286,8 +337,8 @@ def test_assignment_failure_never_releases_worker(monkeypatch, tmp_path):
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object runtime test")
 def test_job_close_failure_reports_cleanup_after_reaping(monkeypatch, tmp_path):
-    temporary_directory = pdf_parser.tempfile.TemporaryDirectory
-    monkeypatch.setattr(pdf_parser.tempfile, "TemporaryDirectory",
+    temporary_directory = pdf_parser.tempfile.mkdtemp
+    monkeypatch.setattr(pdf_parser.tempfile, "mkdtemp",
                         lambda **kwargs: temporary_directory(dir=tmp_path, **kwargs))
     processes = []
     original_spawn = pdf_parser.subprocess.Popen
@@ -311,6 +362,42 @@ def test_job_close_failure_reports_cleanup_after_reaping(monkeypatch, tmp_path):
     assert len(processes) == 1 and processes[0].poll() is not None
     assert processes[0].stdin.closed and processes[0].stdout.closed
     assert not list(tmp_path.glob("foreman-pdf-*"))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows file sharing runtime test")
+def test_open_input_refuses_storage_removal_after_worker_exit(monkeypatch, tmp_path):
+    spawn, mkdir, remove = subprocess.Popen, pdf_parser.tempfile.mkdtemp, pdf_parser.shutil.rmtree
+    held, processes, sharing_errors = [], [], []
+
+    def track(*args, **kwargs):
+        directory = Path(kwargs["cwd"])
+        held.append((directory / "input.pdf").open("rb"))
+        child = spawn(*args, **kwargs)
+        processes.append((child, directory))
+        return child
+
+    def capture(directory):
+        try:
+            remove(directory)
+        except PermissionError as exc:
+            sharing_errors.append(exc.winerror)
+            raise
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pdf_parser.subprocess, "Popen", track)
+        patch.setattr(pdf_parser.tempfile, "mkdtemp", lambda **kwargs: mkdir(dir=tmp_path, **kwargs))
+        patch.setattr(pdf_parser.shutil, "rmtree", capture)
+        try:
+            with pytest.raises(pdf_parser.PdfParserError, match="parser_cleanup_failed"):
+                pdf_parser.extract_pdf(make_pdf("Synthetic sharing check"))
+            child, directory = processes[0]
+            assert child.poll() == 0 and child.stdin.closed and child.stdout.closed
+            assert (directory / "input.pdf").exists() and sharing_errors == [32]
+        finally:
+            for handle in held:
+                handle.close()
+    remove(directory)
+    assert not directory.exists()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object handshake test")
@@ -388,11 +475,15 @@ def test_linux_cpu_limit_is_enforced(tmp_path):
 @pytest.mark.skipif(not linux_supported, reason="Linux x86_64/aarch64 runtime test")
 def test_linux_process_creation_is_blocked(tmp_path):
     code, output, _ = _linux_probe(tmp_path,
-        "import errno, subprocess\n"
+        "import errno, os, resource, subprocess\n"
         "m._linux_limits()\n"
+        "assert resource.getrlimit(resource.RLIMIT_AS) == (256 * 1024 * 1024,) * 2\n"
+        "assert resource.getrlimit(resource.RLIMIT_CPU) == (20, 20)\n"
         "try: subprocess.Popen([sys.executable, '-c', 'pass']); print('ESCAPED')\n"
-        "except OSError as exc: print('BLOCKED' if exc.errno == errno.EPERM else 'OTHER')")
-    assert code == 0 and output.strip() == b"BLOCKED"
+        "except OSError as exc: print('BLOCKED_SPAWN' if exc.errno == errno.EPERM else 'OTHER', flush=True)\n"
+        "try: os.execv(sys.executable, [sys.executable, '-c', 'pass'])\n"
+        "except OSError as exc: print('BLOCKED_EXEC' if exc.errno == errno.EPERM else 'OTHER')")
+    assert code == 0 and output.splitlines() == [b"BLOCKED_SPAWN", b"BLOCKED_EXEC"]
 
 
 @pytest.mark.skipif(not linux_supported, reason="Linux x86_64/aarch64 runtime test")
@@ -418,8 +509,8 @@ def test_linux_real_pdf_and_timeout_cleanup(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(pdf_parser, "__file__", str(script))
     monkeypatch.setattr(pdf_parser, "WALL_SECONDS", 0.25)
-    temporary_directory = pdf_parser.tempfile.TemporaryDirectory
-    monkeypatch.setattr(pdf_parser.tempfile, "TemporaryDirectory",
+    temporary_directory = pdf_parser.tempfile.mkdtemp
+    monkeypatch.setattr(pdf_parser.tempfile, "mkdtemp",
                         lambda **kwargs: temporary_directory(dir=tmp_path, **kwargs))
     processes = []
     original = pdf_parser.subprocess.Popen
@@ -436,3 +527,15 @@ def test_linux_real_pdf_and_timeout_cleanup(monkeypatch, tmp_path):
     assert len(processes) == 1 and processes[0].poll() is not None
     assert processes[0].stdout.closed and processes[0].stdin.closed
     assert not list(tmp_path.glob("foreman-pdf-*"))
+
+
+def test_parser_timeout_preserved_when_storage_cleanup_fails(monkeypatch, caplog):
+    from app.documents.ingestion import resource_admission_blocked
+    monkeypatch.setattr(pdf_parser, "WALL_SECONDS", 0)
+    def fail_remove(directory):
+        raise OSError("PRIVATE_STORAGE")
+    monkeypatch.setattr(pdf_parser.shutil, "rmtree", fail_remove)
+    with pytest.raises(pdf_parser.PdfParserError, match="parser_timeout"):
+        pdf_parser.extract_pdf(make_pdf("test"))
+    assert resource_admission_blocked.is_set()
+    assert "PRIVATE_STORAGE" not in caplog.text

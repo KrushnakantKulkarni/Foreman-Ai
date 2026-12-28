@@ -810,6 +810,21 @@ class DocumentRepository:
         )
         return (await session.execute(query.with_for_update() if lock else query)).all()
 
+    async def interrupted_embedding_is_empty(self, session: AsyncSession, upload: DocumentUpload, *, lock: bool):
+        if upload.embedding_model is not None:
+            return False
+        query = (
+            select(Document.chunk_index, Document.embedding.is_not(None))
+            .where(Document.upload_id == upload.id, Document.user_id == upload.user_id)
+            .order_by(Document.chunk_index)
+            .limit(1001)
+        )
+        rows = (await session.execute(query.with_for_update() if lock else query)).all()
+        return 0 < len(rows) <= 1000 and all(
+            index == position and not has_vector
+            for position, (index, has_vector) in enumerate(rows)
+        )
+
     async def store_embeddings(self, session: AsyncSession, upload: DocumentUpload, chunks, vectors):
         table = Document.__table__
         await session.execute(

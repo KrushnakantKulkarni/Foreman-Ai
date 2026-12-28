@@ -492,3 +492,30 @@ async def test_text_processing_waits_for_completion_across_repeated_cancellation
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, timeout=5)
     assert finished.is_set()
+
+
+async def test_cleanup_drain_is_bounded_and_observes_completion():
+    import asyncio
+    from app.documents.ingestion import cleanup_resource, drain_cleanup, resource_admission_blocked
+    release = asyncio.Event()
+    assert not await cleanup_resource(release.wait, "test pending", timeout=0.01, report_only=True)
+    assert not await asyncio.wait_for(drain_cleanup(timeout=0.01), 1)
+    release.set()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert resource_admission_blocked.is_set()
+
+
+@pytest.mark.parametrize("reject", [False, True])
+async def test_spool_failure_preserves_primary_and_retains_admission(monkeypatch, reject, caplog):
+    from app.documents import ingestion
+    def fail_close(self):
+        raise OSError("PRIVATE_SPOOL")
+    monkeypatch.setattr(ingestion.BoundedMultipartParser, "close_files", fail_close)
+    name = "bad.exe" if reject else "good.txt"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/upload", files={"file": (name, b"test")})
+    assert response.status_code == (415 if reject else 503)
+    assert response.json()["detail"]["code"] == ("unsupported_file_format" if reject else "upload_cleanup_failed")
+    assert ingestion.resource_admission_blocked.is_set()
+    assert "PRIVATE_SPOOL" not in caplog.text

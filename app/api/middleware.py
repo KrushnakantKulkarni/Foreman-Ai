@@ -5,6 +5,7 @@ from app.core.observability import request_id_var
 from collections.abc import Awaitable, Callable
 
 from fastapi import Request, Response
+from starlette._utils import get_route_path
 from app.core.errors import problem_response
 
 
@@ -16,7 +17,7 @@ async def csrf_middleware(
     request: Request,
     call_next: Callable[[Request], Awaitable[Response]],
 ) -> Response:
-    path = request.url.path
+    path = get_route_path(request.scope)
 
     protected_path = (
         path == "/auth/refresh"

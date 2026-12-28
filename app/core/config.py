@@ -1,3 +1,5 @@
+import base64
+import json
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -23,24 +25,64 @@ def validate_local_redis_url(url: str) -> str:
         raise ValueError("Invalid local Redis endpoint") from None
     return url
 
+
+def _looks_like_der(value: str) -> bool:
+    # Common hex/base64 encodings of a complete DER SEQUENCE (keys and certificates).
+    try:
+        data = bytes.fromhex(value)
+    except ValueError:
+        try:
+            data = base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
+        except ValueError:
+            return False
+    if len(data) < 3 or data[0] != 0x30:
+        return False
+    size = data[1]
+    if size < 128:
+        return size == len(data) - 2
+    count = size - 128
+    return 1 <= count <= 4 and int.from_bytes(data[2:2 + count], "big") == len(data) - 2 - count
+
+
 class Settings(BaseSettings):
     environment: str = "local"
-    database_url: str = "postgresql+psycopg://foreman:foreman@db:5432/foreman"
+    database_url: str = Field(repr=False, default="postgresql+psycopg://foreman:foreman@db:5432/foreman")
     log_level: str = "DEBUG"
     checkpoint_auto_setup: bool = True
-    SECRET_KEY: str  # No default — must be set in .env; app will fail to start if missing
+    SECRET_KEY: str = Field(repr=False)
+
+    @model_validator(mode="after")
+    def validate_symmetric_secret(self):
+        key = self.SECRET_KEY
+        if not key or not key.isprintable() or key != key.strip():
+            raise ValueError("Invalid symmetric secret")
+        if self.environment not in {"local", "test"} and len(key.encode("utf-8")) < 32:
+            raise ValueError("HS256 requires at least 32 bytes")
+        # python-jose interprets JSON as key material during verification.
+        try:
+            json.loads(key, parse_int=str, parse_float=str)
+        except json.JSONDecodeError:
+            pass
+        else:
+            raise ValueError("JSON secrets are unsupported")
+        if (key.startswith(("{", "[", '"')) or "-----BEGIN " in key.upper()
+                or "---- BEGIN " in key.upper()
+                or any(tag in key.lower() for tag in ("ssh-", "ecdsa-sha2-", "-cert-v01@openssh.com"))
+                or _looks_like_der(key)):
+            raise ValueError("Expected a symmetric secret")
+        return self
 
     llm_provider: Literal["openai", "anthropic"] = "openai"
-    openai_api_key: str | None = None
-    anthropic_api_key: str | None = None
+    openai_api_key: str | None = Field(repr=False, default=None)
+    anthropic_api_key: str | None = Field(repr=False, default=None)
     llm_model: str | None = None
 
     langfuse_enabled: bool = False
-    langfuse_public_key: str | None = None
-    langfuse_secret_key: str | None = None
-    langfuse_host: str = "https://cloud.langfuse.com"
+    langfuse_public_key: str | None = Field(repr=False, default=None)
+    langfuse_secret_key: str | None = Field(repr=False, default=None)
+    langfuse_host: str = Field(repr=False, default="https://cloud.langfuse.com")
 
-    upstash_redis_rest_url: str | None = None
+    upstash_redis_rest_url: str | None = Field(repr=False, default=None)
     upstash_redis_rest_token: str | None = Field(default=None, repr=False)
     local_redis_url: str | None = Field(default=None, repr=False)
     redis_timeout_seconds: float = 3.0

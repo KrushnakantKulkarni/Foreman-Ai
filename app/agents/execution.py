@@ -31,6 +31,8 @@ from app.db.repository import (
 from app.core.config import settings
 from app.core.budget import BudgetError
 from app.db.models import BudgetReservation
+from app.db.session import rollback_session
+from app.documents.ingestion import require_resource_capacity, resource_admission_blocked
 from app.core.rate_limiter import active_timeout
 from app.tools.registry import ToolExecutionError, get_tool, supports_tools
 from app.tools.audit import execute_audited
@@ -46,12 +48,7 @@ CLEANUP_TIMEOUT_SECONDS = 5
 
 
 async def _rollback_bounded(session: AsyncSession) -> bool:
-    try:
-        async with asyncio.timeout(CLEANUP_TIMEOUT_SECONDS):
-            await session.rollback()
-        return True
-    except Exception:
-        return False
+    return await rollback_session(session, timeout=CLEANUP_TIMEOUT_SECONDS)
 
 
 @asynccontextmanager
@@ -80,11 +77,11 @@ async def execution_lifecycle(
             else "execution_cancelled" if isinstance(exc, asyncio.CancelledError)
             else "execution_failed"
         )
-        outcome = "outcome_unknown" if uncertain else "failed"
+        outcome = "outcome_unknown" if uncertain or resource_admission_blocked.is_set() else "failed"
         if await _rollback_bounded(session):
             try:
                 async with asyncio.timeout(CLEANUP_TIMEOUT_SECONDS):
-                    if not uncertain:
+                    if outcome == "failed":
                         unresolved = await session.scalar(select(BudgetReservation.id).where(
                             BudgetReservation.user_id == user_id, BudgetReservation.operation_id == run_id,
                             BudgetReservation.status.in_(("reserved", "uncertain")),
@@ -106,7 +103,7 @@ async def execution_lifecycle(
                             commit=False,
                         )
                     await session.commit()
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 await _rollback_bounded(session)
         raise
 
@@ -643,6 +640,7 @@ async def resume_thread(
             for approval_id, (handler, arguments) in zip(
                 expected_ids, prepared, strict=True
             ):
+                require_resource_capacity()
                 result = await execute_audited(
                     tool_name="send_email",
                     handler=handler,

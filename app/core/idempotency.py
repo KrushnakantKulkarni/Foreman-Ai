@@ -249,6 +249,22 @@ async def fail_request(
         await session.commit()
 
 
+async def reconcile_interrupted_run(
+    session: AsyncSession, *, user_id: UUID, thread_id: UUID, run_id: UUID,
+) -> None:
+    await session.execute(
+        update(IdempotencyKey)
+        .where(
+            IdempotencyKey.user_id == user_id,
+            IdempotencyKey.thread_id == thread_id,
+            IdempotencyKey.run_id == run_id,
+            IdempotencyKey.operation.in_(("invoke", "resume", "expire")),
+            IdempotencyKey.status == "pending",
+        )
+        .values(status="outcome_unknown")
+    )
+
+
 async def purge_completed_requests(
     session: AsyncSession,
 ) -> int:

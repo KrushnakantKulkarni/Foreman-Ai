@@ -3,10 +3,12 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+from fastapi import HTTPException
 
 from app.core import redis_client
 from app.core.config import Settings
-from app.core.redis_client import RedisUnavailable, redis_command
+from app.core.redis_client import RedisCleanupUnconfirmed, RedisUnavailable, redis_command
+from app.documents.ingestion import ResourceCleanupUnconfirmed, resource_admission_blocked
 
 
 @pytest.fixture
@@ -32,10 +34,7 @@ def transport(monkeypatch):
     )
 
     client = AsyncMock()
-    context = AsyncMock()
-    context.__aenter__.return_value = client
-
-    factory = Mock(return_value=context)
+    factory = Mock(return_value=client)
 
     monkeypatch.setattr(
         redis_client.httpx,
@@ -72,6 +71,7 @@ async def test_successful_redis_command(transport):
         },
         json=["PING"],
     )
+    client.aclose.assert_awaited_once()
 
 
 @pytest.mark.parametrize(
@@ -232,9 +232,10 @@ async def test_native_cleanup_error_is_sanitized(native_transport):
     client, _ = native_transport
     client.execute_command.return_value = True
     client.aclose.side_effect = redis_client.RedisError("PRIVATE_CLOSE_DETAILS")
-    with pytest.raises(RedisUnavailable, match="Redis operation failed") as captured:
+    with pytest.raises(RedisCleanupUnconfirmed, match="Redis operation failed") as captured:
         await redis_command("PING")
     assert "PRIVATE_CLOSE_DETAILS" not in str(captured.value)
+    assert resource_admission_blocked.is_set()
 
 
 @pytest.mark.parametrize("cleanup_error", [
@@ -248,14 +249,65 @@ async def test_native_cancellation_survives_cleanup_failure(native_transport, cl
     with pytest.raises(asyncio.CancelledError):
         await redis_command("PING")
     client.aclose.assert_awaited_once()
+    assert resource_admission_blocked.is_set()
 
 
-async def test_native_cancellation_during_cleanup_propagates(native_transport):
-    client, _ = native_transport
+@pytest.mark.parametrize("fixture_name", ["native_transport", "transport"])
+@pytest.mark.parametrize("close_fails", [True, False])
+async def test_repeated_cancellation_waits_for_redis_cleanup(request, fixture_name, close_fails):
+    client, _ = request.getfixturevalue(fixture_name)
     client.execute_command.return_value = True
-    client.aclose.side_effect = asyncio.CancelledError()
+    client.post.return_value = httpx.Response(200, json={"result": "PONG"},
+                                              request=httpx.Request("POST", "https://redis.example.test"))
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def close():
+        entered.set()
+        await release.wait()
+        if close_fails:
+            raise OSError("PRIVATE_CLOSE_DETAILS")
+
+    client.aclose.side_effect = close
+    task = asyncio.create_task(redis_command("PING"))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        for _ in range(2):
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+    finally:
+        release.set()
     with pytest.raises(asyncio.CancelledError):
+        await task
+    assert resource_admission_blocked.is_set() is close_fails
+
+
+async def test_native_unconfirmed_cleanup_blocks_new_invocation(native_transport, monkeypatch):
+    from app.core import rate_limiter
+
+    client, _ = native_transport
+    client.execute_command.return_value = 1
+    client.aclose.side_effect = asyncio.CancelledError()
+    monkeypatch.setattr(rate_limiter, "redis_command", redis_command)
+    with pytest.raises(HTTPException) as captured:
+        async with rate_limiter.invoke_concurrency("first-user"):
+            pytest.fail("lease admission ignored Redis closure failure")
+    assert captured.value.detail == {"code": "limiter_unavailable"}
+    assert resource_admission_blocked.is_set()
+    with pytest.raises(ResourceCleanupUnconfirmed):
+        async with rate_limiter.invoke_concurrency("second-user"):
+            pytest.fail("cleanup latch did not block an unrelated invocation")
+    client.execute_command.assert_awaited_once()
+
+
+async def test_http_primary_failure_survives_close_failure(transport):
+    client, _ = transport
+    client.post.side_effect = httpx.ConnectError("private transport failure")
+    client.aclose.side_effect = OSError("private close failure")
+    with pytest.raises(RedisUnavailable, match="Redis operation failed") as captured:
         await redis_command("PING")
+    assert type(captured.value) is RedisUnavailable
+    assert resource_admission_blocked.is_set()
 
 
 async def test_native_timeout_is_bounded(native_transport):

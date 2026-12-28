@@ -287,7 +287,7 @@ async def test_admission_stays_occupied_during_repeated_cancel_cleanup(client, d
 
 @pytest.mark.parametrize("confirmed", [True, False])
 @pytest.mark.parametrize("cancel", [True, False])
-async def test_exceptional_spool_cleanup_controls_admission(client, db_session, monkeypatch, confirmed, cancel):
+async def test_exceptional_spool_cleanup_controls_admission(client, db_session, monkeypatch, caplog, confirmed, cancel):
     from starlette import formparsers
 
     user = await make_user(db_session)
@@ -346,10 +346,16 @@ async def test_exceptional_spool_cleanup_controls_admission(client, db_session, 
                 response = await client.post("/documents", content=body, headers={
                     **headers(user), "Content-Type": content_type,
                 })
-                expected = (422, "invalid_multipart") if confirmed else (503, "upload_cleanup_failed")
+                expected = (422, "invalid_multipart")
                 assert (response.status_code, response.json()["code"]) == expected
 
         create.assert_not_awaited()
+        assert ingestion.resource_admission_blocked.is_set() == (not confirmed)
+        if not confirmed:
+            assert "Multipart spool closure unconfirmed" in caplog.text
+            assert "Resource cleanup unconfirmed for multipart spool" in caplog.text
+        assert "private path" not in caplog.text
+        assert await db_session.scalar(select(func.count()).select_from(DocumentUpload)) == 0
         assert len(files) == 1 and files[0][0].closed == confirmed
         assert slots.acquire(blocking=False)
         second = slots.acquire(blocking=False)
@@ -363,3 +369,31 @@ async def test_exceptional_spool_cleanup_controls_admission(client, db_session, 
         for file, real_close in files:
             file.close = real_close
             real_close()
+
+
+async def test_cleanup_only_failure_preserves_cleanup_error_and_admission(client, db_session, monkeypatch, caplog):
+    user = await make_user(db_session)
+    slots = threading.BoundedSemaphore(2)
+    monkeypatch.setattr(documents, "upload_slots", slots)
+    create = AsyncMock(wraps=documents.repository.create_upload_with_chunks)
+    monkeypatch.setattr(documents.repository, "create_upload_with_chunks", create)
+    original_close = BoundedMultipartParser.close_files
+
+    def unconfirmed_close(parser):
+        original_close(parser)
+        raise ingestion.SpoolCleanupUnconfirmed()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(BoundedMultipartParser, "close_files", unconfirmed_close)
+        response = await post(client, user)
+    assert (response.status_code, response.json()["code"]) == (503, "upload_cleanup_failed")
+    assert ingestion.resource_admission_blocked.is_set()
+    assert "Resource cleanup unconfirmed for multipart spool" in caplog.text
+    create.assert_not_awaited()
+    assert await db_session.scalar(select(func.count()).select_from(DocumentUpload)) == 0
+    assert slots.acquire(blocking=False)
+    assert not slots.acquire(blocking=False)
+    slots.release()
+    blocked = await post(client, user)
+    assert (blocked.status_code, blocked.json()["code"]) == (503, "resource_cleanup_unconfirmed")
+    create.assert_not_awaited()

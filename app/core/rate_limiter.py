@@ -4,6 +4,7 @@ from fastapi import HTTPException, Request
 
 from app.core.config import settings
 from app.core.redis_client import RedisUnavailable, redis_command
+from app.documents.ingestion import require_resource_capacity, resource_admission_blocked, retain_resource_admission, wait_for_cleanup
 
 
 RATE_LIMIT_SCRIPT = """
@@ -85,6 +86,7 @@ async def enforce_rate_limit(
 # Invoke concurrency protection
 
 import asyncio
+import sys
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from uuid import uuid4
@@ -129,6 +131,7 @@ return redis.call('ZREM', KEYS[1], ARGV[1])
 
 @asynccontextmanager
 async def invoke_concurrency(user_id):
+    require_resource_capacity()
     key = limiter_key("invoke-concurrency", str(user_id))
     lease_id = str(uuid4())
 
@@ -161,6 +164,7 @@ async def invoke_concurrency(user_id):
     retain_lease = False
     try:
         async with timeout:
+            require_resource_capacity()
             yield
 
     except TimeoutError:
@@ -174,20 +178,22 @@ async def invoke_concurrency(user_id):
 
         if isinstance(exc, BudgetCleanupUnconfirmed):
             retain_lease = True
+            if not resource_admission_blocked.is_set():
+                retain_resource_admission("budget session", exc)
         raise
 
     finally:
         active_timeout.reset(token)
-        if retain_lease:
+        if retain_lease or resource_admission_blocked.is_set():
             logger.warning("invoke_lease_retained_unconfirmed_cleanup")
         else:
+            primary = sys.exception()
             try:
-                await redis_command(
-                    "EVAL",
-                    RELEASE_LEASE_SCRIPT,
-                    1,
-                    key,
-                    lease_id,
-                )
+                await wait_for_cleanup(asyncio.create_task(
+                    redis_command("EVAL", RELEASE_LEASE_SCRIPT, 1, key, lease_id)
+                ))
+            except asyncio.CancelledError:
+                if primary is None:
+                    raise
             except RedisUnavailable:
                 logger.warning("invoke_lease_release_failed")

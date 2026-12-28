@@ -1,5 +1,5 @@
 import asyncio
-from contextlib import AsyncExitStack
+import sys
 from datetime import datetime, timezone
 from typing import Annotated
 from uuid import UUID, uuid4
@@ -19,11 +19,12 @@ from app.core.config import settings
 from app.core.demo_access import require_demo_access
 from app.core.feature_flags import require_invokes_enabled
 from app.core.idempotency import find_replay
+from app.core.maintenance import INTERRUPTED_EXECUTION
 from app.core.rate_limiter import enforce_rate_limit, invoke_concurrency
 from app.core.observability import observe, execution_metadata
 from app.db.repository import AgentRepository, ApprovalRepository, ThreadRepository
-from app.db.session import get_session, AsyncSessionLocal
-from app.documents.ingestion import wait_for_cleanup
+from app.db.session import AsyncSessionLocal, close_session, get_session, rollback_session
+from app.documents.ingestion import ResourceCleanupUnconfirmed, cleanup_resource, require_resource_capacity
 from app.llm.metering import metered_chat, record_embedding_usage
 from app.llm.openai_adapter import OpenAIAdapter
 from app.llm.anthropic_adapter import AnthropicAdapter
@@ -156,8 +157,9 @@ async def get_thread_messages(
 
     run_id = str(thread.run_id)
 
-    await session.rollback()
+    await rollback_session(session)
 
+    require_resource_capacity()
     checkpointer = get_checkpointer()
 
     try:
@@ -207,7 +209,7 @@ async def get_thread_messages(
         return messages[offset:offset + limit]
 
     finally:
-        await checkpointer.close()
+        await cleanup_resource(checkpointer.close, "checkpointer")
 
 
 class ApprovalProposal(BaseModel):
@@ -419,16 +421,9 @@ async def invoke(
             detail={"code": "llm_not_configured"},
         )
 
-    await session.rollback()
+    await rollback_session(session)
 
-    query_usage = []
-    retrieval_closed = False
-
-    async def account_query(agent_id):
-        if retrieval_closed:
-            await record_embedding_usage(query_usage, user_id=current_user, agent_id=agent_id)
-
-    async with AsyncExitStack() as accounting, invoke_concurrency(current_user):
+    async with invoke_concurrency(current_user):
         checkpointer = get_checkpointer()
 
         try:
@@ -510,16 +505,10 @@ async def invoke(
 
             run_id = uuid4()
             metering_agent_id = locked_thread.agent_id
-            accounting.push_async_callback(account_query, metering_agent_id)
 
             async def search_handler(query: str):
-                nonlocal retrieval_closed
                 retrieval_session = AsyncSessionLocal()
-
-                async def close_retrieval():
-                    nonlocal retrieval_closed
-                    await retrieval_session.close()
-                    retrieval_closed = True
+                query_usage = []
 
                 try:
                     rag = RAGTool(api_key=settings.openai_api_key)
@@ -532,7 +521,12 @@ async def invoke(
                         bounded = [chunk.__dict__ | {"content": chunk.content[:1000]} for chunk in chunks]
                         return jsonable_encoder(bounded)
                     finally:
-                        await wait_for_cleanup(asyncio.create_task(close_retrieval()))
+                        if await cleanup_resource(retrieval_session.close, "retrieval session"):
+                            accounted = await record_embedding_usage(
+                                query_usage, user_id=current_user, agent_id=metering_agent_id,
+                            )
+                            if not accounted and sys.exception() is None:
+                                raise ResourceCleanupUnconfirmed()
                 except HTTPException:
                     raise
                 except EmbeddingTimeout:
@@ -555,43 +549,34 @@ async def invoke(
                 )
 
             def graph_factory(allowed_tools):
-                if settings.llm_provider == "anthropic":
-                    gateway = AnthropicAdapter(
-                        api_key=api_key,
-                        allowed_tools=frozenset(allowed_tools),
-                    )
-                else:
-                    gateway = OpenAIAdapter(api_key=api_key)
-
                 class MeteredGateway:
+                    def __init__(self, kind, provider, tools):
+                        self.kind = kind
+                        self.provider = provider
+                        self.tools = tools
+
                     async def chat(self, request):
-                        with paid_stage(current_user, run_id, "chat"):
-                            return await metered_chat(
-                                gateway=gateway,
-                                request=request,
-                                session=session,
-                                user_id=current_user,
-                                agent_id=metering_agent_id,
-                                provider=settings.llm_provider,
-                            )
+                        require_resource_capacity()
+                        gateway = (AnthropicAdapter(api_key=api_key, allowed_tools=self.tools)
+                                   if self.provider == "anthropic" else OpenAIAdapter(api_key=api_key))
+                        try:
+                            with paid_stage(current_user, run_id, self.kind):
+                                return await metered_chat(
+                                    gateway=gateway, request=request, session=None, user_id=current_user,
+                                    agent_id=metering_agent_id, provider=self.provider,
+                                )
+                        finally:
+                            # The gateway protocol also supports implementations without owned clients.
+                            if getattr(type(gateway), "aclose", None) is not None:
+                                await cleanup_resource(gateway.aclose, "chat provider")
 
                 synthesis_gateway = None
                 if "search_knowledge_base" in allowed_tools:
-                    synthesis_adapter = AnthropicAdapter(api_key=api_key, allowed_tools=frozenset())
-
-                    class MeteredSynthesisGateway:
-                        async def chat(self, request):
-                            with paid_stage(current_user, run_id, "synthesis"):
-                                return await metered_chat(
-                                    gateway=synthesis_adapter, request=request, session=None,
-                                    user_id=current_user, agent_id=metering_agent_id,
-                                    provider="anthropic",
-                                )
-                    synthesis_gateway = MeteredSynthesisGateway()
+                    synthesis_gateway = MeteredGateway("synthesis", "anthropic", frozenset())
 
                 return compile_agent_graph(
                     checkpointer.saver,
-                    gateway=MeteredGateway(),
+                    gateway=MeteredGateway("chat", settings.llm_provider, frozenset(allowed_tools)),
                     model=settings.llm_model,
                     executor=ToolExecutor(
                         allowed_tools,
@@ -620,7 +605,10 @@ async def invoke(
                 )
 
         finally:
-            await checkpointer.close()
+            try:
+                await cleanup_resource(checkpointer.close, "checkpointer")
+            finally:
+                await close_session(session)
 
 
 class ResumeRequest(BaseModel):
@@ -642,7 +630,6 @@ async def resume_agent_thread(
     ] = None,
 ):
     from app.agents.execution import (
-        CLEANUP_TIMEOUT_SECONDS,
         EXECUTION_TIMEOUT_SECONDS,
         resume_thread,
     )
@@ -690,8 +677,9 @@ async def resume_agent_thread(
 
             trusted_run_id = thread.run_id
 
-            await session.rollback()
+            await rollback_session(session)
 
+            require_resource_capacity()
             checkpointer = get_checkpointer()
             await checkpointer.setup()
 
@@ -724,11 +712,7 @@ async def resume_agent_thread(
     finally:
         active_timeout.reset(token)
         if checkpointer is not None:
-            try:
-                async with asyncio.timeout(CLEANUP_TIMEOUT_SECONDS):
-                    await checkpointer.close()
-            except Exception:
-                pass
+            await cleanup_resource(checkpointer.close, "checkpointer")
 
 
 class ExpireApprovalsRequest(BaseModel):
@@ -749,7 +733,6 @@ async def expire_thread_approvals(
     ] = None,
 ):
     from app.agents.execution import (
-        CLEANUP_TIMEOUT_SECONDS,
         EXECUTION_TIMEOUT_SECONDS,
         resume_thread,
     )
@@ -793,8 +776,9 @@ async def expire_thread_approvals(
                 )
 
             trusted_run_id = thread.run_id
-            await session.rollback()
+            await rollback_session(session)
 
+            require_resource_capacity()
             checkpointer = get_checkpointer()
             await checkpointer.setup()
             graph = compile_agent_graph(checkpointer.saver)
@@ -825,11 +809,7 @@ async def expire_thread_approvals(
     finally:
         active_timeout.reset(token)
         if checkpointer is not None:
-            try:
-                async with asyncio.timeout(CLEANUP_TIMEOUT_SECONDS):
-                    await checkpointer.close()
-            except Exception:
-                pass
+            await cleanup_resource(checkpointer.close, "checkpointer")
 
 
 class RecoverRequest(BaseModel):
@@ -850,8 +830,9 @@ async def recover_thread(
     if thread.run_id != request.run_id:
         raise HTTPException(409, detail={"code": "execution_run_mismatch"})
     # Running includes crashed workers whose termination is unverified.
-    if thread.status != "blocked":
+    if thread.status != "blocked" or thread.execution_error_code == INTERRUPTED_EXECUTION:
         raise HTTPException(409, detail={"code": "execution_not_recoverable"})
+    require_resource_capacity()
     checkpointer = get_checkpointer()
     try:
         await checkpointer.setup()
@@ -898,4 +879,4 @@ async def recover_thread(
         await session.refresh(thread)
         return thread
     finally:
-        await checkpointer.close()
+        await cleanup_resource(checkpointer.close, "checkpointer")

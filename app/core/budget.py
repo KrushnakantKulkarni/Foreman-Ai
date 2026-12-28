@@ -16,7 +16,7 @@ from app.core.config import settings
 from app.core.demo_access import require_demo_access
 from app.db.models import BudgetReservation, FeatureFlag, User
 from app.db.session import AsyncSessionLocal
-from app.documents.ingestion import wait_for_cleanup
+from app.documents.ingestion import cleanup_resource, require_resource_capacity
 from app.llm.pricing import PRICING_TABLE
 
 
@@ -102,6 +102,7 @@ async def dispatch_chat(resource, provider, params):
     if len(envelope) > 65536:
         raise BudgetError("provider_request_too_large", 422)
     identity = await reserve(operation, provider, params["model"], len(envelope) + 256, params["max_tokens"])
+    require_resource_capacity()
     raw = await resource.with_raw_response.create(**params)
     try:
         evidence = raw.http_response.json()
@@ -159,23 +160,11 @@ async def _transaction():
     except (SQLAlchemyError, TimeoutError):
         raise BudgetError("budget_unavailable") from None
     finally:
-        async def close():
-            async with asyncio.timeout(10):
-                await session.close()
-
-        cleanup = asyncio.create_task(close())
-        try:
-            await wait_for_cleanup(cleanup)
-        except asyncio.CancelledError:
-            if cleanup.cancelled() or cleanup.exception() is not None:
-                raise BudgetCleanupUnconfirmed() from None
-            raise
-        except Exception:
-            logger.error("Budget session cleanup unconfirmed")
-            raise BudgetCleanupUnconfirmed() from None
+        await cleanup_resource(session.close, "budget session", timeout=10, error=BudgetCleanupUnconfirmed())
 
 
 async def reserve(operation: PaidOperation, provider: str, model: str, inputs: int, outputs: int) -> UUID:
+    require_resource_capacity()
     if (not isinstance(operation, PaidOperation) or not isinstance(operation.user_id, UUID)
             or not isinstance(operation.operation_id, UUID)
             or operation.kind not in ("chat", "synthesis", "query", "document")

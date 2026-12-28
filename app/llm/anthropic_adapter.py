@@ -60,6 +60,9 @@ class AnthropicAdapter:
         self._client = AsyncAnthropic(**kwargs)
         self._allowed_tools = allowed_tools
 
+    async def aclose(self) -> None:
+        await self._client.close()
+
     async def chat(self, request: LLMRequest) -> LLMResponse:
         """
         Send a chat completion request to Anthropic.

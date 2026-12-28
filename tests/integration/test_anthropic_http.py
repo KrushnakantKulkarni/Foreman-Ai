@@ -70,6 +70,7 @@ def provider_clients(monkeypatch):
     monkeypatch.setattr(settings, "llm_model", "claude-3-haiku")
 
     sdk = Mock()
+    sdk.close = AsyncMock()
     sdk.messages.create = AsyncMock()
     raw_resource(sdk.messages, "anthropic")
 
@@ -81,7 +82,10 @@ def provider_clients(monkeypatch):
     )
     monkeypatch.setattr(threads, "OpenAIAdapter", openai)
 
-    return anthropic, sdk, openai
+    yield anthropic, sdk, openai
+
+    assert sdk.close.await_count == anthropic.call_count
+    assert sdk.close.call_count == sdk.close.await_count
 
 
 def native_response(*blocks):

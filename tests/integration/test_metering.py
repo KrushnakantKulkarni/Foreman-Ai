@@ -13,6 +13,7 @@ Categories:
 Total: 8 tests
 """
 
+import asyncio
 import pytest
 import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -355,6 +356,78 @@ async def test_metering_timeout_awaits_cleanup(db_session, test_user, monkeypatc
     usage_session.close.assert_awaited_once()
 
 
+async def test_unconfirmed_chat_metering_cleanup_blocks_paid_admission(test_user, monkeypatch, caplog):
+    from app.documents.ingestion import ResourceCleanupUnconfirmed, resource_admission_blocked
+    from app.core import rate_limiter
+    from app.llm import metering
+
+    session = MagicMock(commit=AsyncMock(), close=AsyncMock(side_effect=OSError("private close payload")))
+    monkeypatch.setattr(metering, "AsyncSessionLocal", lambda: session)
+    gateway = AsyncMock()
+    gateway.chat.return_value = make_response()
+    with pytest.raises(ResourceCleanupUnconfirmed):
+        async with rate_limiter.invoke_concurrency(test_user):
+            await metered_chat(gateway, make_request(), None, test_user, "openai")
+    assert resource_admission_blocked.is_set()
+    assert rate_limiter.redis_command.await_count == 1
+    assert "private close payload" not in caplog.text
+    gateway.chat.assert_awaited_once()
+    session.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_repeated_cancelled_rollback_and_pool_return(monkeypatch, timeout):
+    from sqlalchemy import text
+    from app.db.session import engine, managed_session, rollback_session
+    from app.documents.ingestion import resource_admission_blocked
+
+    active, entered, release, returned = (asyncio.Event() for _ in range(4))
+    session = AsyncSessionLocal()
+    rollback = session.rollback
+
+    async def held_rollback():
+        entered.set()
+        await release.wait()
+        await rollback()
+        returned.set()
+
+    monkeypatch.setattr(session, "rollback", held_rollback)
+
+    async def request():
+        async with managed_session(session):
+            await session.execute(text("SELECT 1"))
+            try:
+                active.set()
+                await asyncio.Future()
+            finally:
+                await rollback_session(session, timeout=0.05 if timeout else 5)
+
+    task = asyncio.create_task(request())
+    try:
+        async with asyncio.timeout(5):
+            await active.wait()
+            task.cancel()
+            await entered.wait()
+            task.cancel()
+            await asyncio.sleep(0)
+            assert engine.pool.checkedout() == 1
+            assert not task.done()
+            if timeout:
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert engine.pool.checkedout() == 1 and resource_admission_blocked.is_set()
+            else:
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert not resource_admission_blocked.is_set()
+    finally:
+        release.set()
+        await asyncio.wait_for(returned.wait(), 5)
+        await asyncio.gather(task, return_exceptions=True)
+    assert engine.pool.checkedout() == 0
+
+
 # ─────────────────────────────────────────────────────────────
 # Category 4: Integration with Gateway Abstraction (2 tests)
 # ─────────────────────────────────────────────────────────────
@@ -558,3 +631,99 @@ async def test_11_preserves_six_decimal_cost(
     assert log.cost_usd == Decimal("0.000004")
     assert log.input_tokens == 10
     assert log.output_tokens == 5
+
+
+@pytest.mark.parametrize("overdue", [False, True])
+async def test_failed_rollback_has_sequential_terminal_owner(monkeypatch, overdue):
+    from app.db.session import managed_session, rollback_session
+    from app.documents.ingestion import resource_admission_blocked, drain_cleanup
+    entered, release, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    session = AsyncSessionLocal()
+    await session.execute(__import__("sqlalchemy").text("SELECT 1"))
+    real_close = session.close
+    order = []
+    async def rollback():
+        entered.set()
+        if overdue:
+            await release.wait()
+        order.append("rollback exited")
+        raise RuntimeError("rollback failure")
+    async def close():
+        order.append("close")
+        await real_close()
+        closed.set()
+    monkeypatch.setattr(session, "rollback", rollback)
+    monkeypatch.setattr(session, "close", close)
+    async def operation():
+        async with managed_session(session):
+            try:
+                raise ValueError("primary")
+            finally:
+                await rollback_session(session, timeout=0.05)
+    task = asyncio.create_task(operation())
+    try:
+        await entered.wait()
+        if overdue:
+            task.cancel()
+            task.cancel()
+        with pytest.raises(ValueError, match="primary"):
+            await task
+        assert resource_admission_blocked.is_set()
+        if overdue:
+            assert order == []
+        release.set()
+        await asyncio.wait_for(closed.wait(), 2)
+        assert order == ["rollback exited", "close"]
+        assert session.info["foreman_session_finished"]
+        assert not await drain_cleanup(timeout=0.1)
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await real_close()
+
+
+async def test_failed_terminal_cleanup_remains_explicitly_unresolved(caplog):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from app.db.session import rollback_session
+    from app.documents.ingestion import drain_cleanup, resource_admission_blocked
+    session = SimpleNamespace(info={}, rollback=AsyncMock(side_effect=OSError()),
+                              close=AsyncMock(side_effect=OSError()), invalidate=AsyncMock(side_effect=OSError()))
+    with pytest.raises(ValueError, match="primary"):
+        try:
+            raise ValueError("primary")
+        finally:
+            assert not await rollback_session(session)
+            session.close.assert_awaited_once()
+            session.invalidate.assert_awaited_once()
+            assert resource_admission_blocked.is_set()
+            assert not await drain_cleanup(0.01)
+            assert "database rollback" in caplog.text
+
+
+@pytest.mark.parametrize("terminal", ["rollback", "close"])
+async def test_postgres_disconnect_retains_admission(setup_and_teardown_db, terminal):
+    from sqlalchemy import text
+    from app.db.session import close_session, engine, rollback_session
+    from app.documents.ingestion import (
+        ResourceCleanupUnconfirmed, require_resource_capacity, resource_admission_blocked,
+    )
+
+    session = AsyncSessionLocal()
+    marker = f"{uuid.uuid4()}@example.test"
+    try:
+        pid = await session.scalar(text("SELECT pg_backend_pid()"))
+        session.add(User(email=marker, password_hash="unused"))
+        await session.flush()
+        async with setup_and_teardown_db.begin() as observer:
+            assert await observer.scalar(text("SELECT pg_terminate_backend(:pid, 3000)"), {"pid": pid})
+        with pytest.raises(ResourceCleanupUnconfirmed):
+            await (rollback_session(session) if terminal == "rollback" else close_session(session))
+        assert engine.pool.checkedout() == 0
+        assert resource_admission_blocked.is_set()
+        with pytest.raises(ResourceCleanupUnconfirmed):
+            require_resource_capacity()
+        async with setup_and_teardown_db() as observer:
+            assert await observer.scalar(select(User.id).where(User.email == marker)) is None
+    finally:
+        await session.invalidate()

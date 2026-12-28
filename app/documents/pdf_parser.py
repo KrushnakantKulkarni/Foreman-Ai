@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import sysconfig
@@ -157,10 +158,11 @@ def extract_pdf(data: bytes, cancelled: threading.Event | None = None) -> list[t
     if not site.is_relative_to(Path(sys.prefix).resolve()):
         raise PdfParserError("parser_unavailable")
     try:
-        temporary = tempfile.TemporaryDirectory(prefix="foreman-pdf-")
+        directory = tempfile.mkdtemp(prefix="foreman-pdf-")
     except OSError:
         raise PdfParserError("parser_unavailable") from None
-    with temporary as directory:
+    storage_safe = True
+    try:
         source = Path(directory) / "input.pdf"
         try:
             source.write_bytes(data)
@@ -186,23 +188,25 @@ def extract_pdf(data: bytes, cancelled: threading.Event | None = None) -> list[t
 
             def read_output():
                 try:
-                    if process.stdout.read(1) != b"R":
-                        return
-                    ready.set()
-                    while True:
-                        block = process.stdout.read(min(65536, OUTPUT_LIMIT - len(output) + 1))
-                        if not block:
-                            break
-                        if len(output) + len(block) > OUTPUT_LIMIT:
-                            overflow.set()
-                            break
-                        output.extend(block)
+                    # A buffered pipe cannot be closed safely by a competing reader thread.
+                    with process.stdout as pipe:
+                        if pipe.read(1) != b"R":
+                            return
+                        ready.set()
+                        while True:
+                            block = pipe.read(min(65536, OUTPUT_LIMIT - len(output) + 1))
+                            if not block:
+                                break
+                            if len(output) + len(block) > OUTPUT_LIMIT:
+                                overflow.set()
+                                break
+                            output.extend(block)
                 except OSError:
                     reader_failed.set()
                 finally:
                     finished.set()
 
-            reader = threading.Thread(target=read_output, daemon=False)
+            reader = threading.Thread(target=read_output, daemon=True)
             reader.start()
             while not ready.is_set():
                 if cancelled.is_set():
@@ -232,17 +236,20 @@ def extract_pdf(data: bytes, cancelled: threading.Event | None = None) -> list[t
                 raise PdfParserError("parser_cancelled")
             if time.monotonic() - started >= WALL_SECONDS:
                 raise PdfParserError("parser_timeout")
-            reader.join(timeout=max(0, WALL_SECONDS - (time.monotonic() - started)))
+            while not finished.is_set():
+                if cancelled.is_set():
+                    raise PdfParserError("parser_cancelled")
+                if time.monotonic() - started >= WALL_SECONDS:
+                    raise PdfParserError("parser_timeout")
+                finished.wait(0.02)
             if cancelled.is_set():
                 raise PdfParserError("parser_cancelled")
             if time.monotonic() - started >= WALL_SECONDS:
                 raise PdfParserError("parser_timeout")
-            if reader.is_alive():
-                raise PdfParserError("parser_timeout")
-            if reader_failed.is_set() or process.returncode != 0:
-                raise PdfParserError("parser_unavailable")
             if overflow.is_set():
                 raise PdfParserError("output_limit_exceeded")
+            if reader_failed.is_set() or process.returncode != 0:
+                raise PdfParserError("parser_unavailable")
             try:
                 result = json.loads(output)
             except (ValueError, UnicodeError):
@@ -271,6 +278,7 @@ def extract_pdf(data: bytes, cancelled: threading.Event | None = None) -> list[t
         except (OSError, ValueError, TypeError, UnicodeError):
             raise PdfParserError("parser_unavailable") from None
         finally:
+            primary = sys.exception()
             cleanup_failed = False
             if process is not None:
                 # On errors, end the Job before waiting on a possibly blocked pipe reader.
@@ -281,9 +289,10 @@ def extract_pdf(data: bytes, cancelled: threading.Event | None = None) -> list[t
                         cleanup_failed = True
                     try:
                         _close_job(job)
-                        job = None
                     except OSError:
                         cleanup_failed = True
+                    finally:
+                        job = None
                 if process.poll() is None:
                     try:
                         process.kill()
@@ -301,38 +310,19 @@ def extract_pdf(data: bytes, cancelled: threading.Event | None = None) -> list[t
                     except (subprocess.TimeoutExpired, OSError):
                         logging.getLogger(__name__).critical("PDF worker termination unconfirmed")
                         cleanup_failed = True
-                        # Keep this supervisor and its admission capacity until reaping succeeds.
-                        while process.poll() is None:
-                            try:
-                                process.kill()
-                                process.wait(timeout=2)
-                            except (OSError, subprocess.TimeoutExpired):
-                                time.sleep(0.1)
+                        storage_safe = False
                 if process.stdin and not process.stdin.closed:
                     try:
                         process.stdin.close()
                     except OSError:
                         cleanup_failed = True
-                if reader is not None:
-                    try:
-                        reader.join(timeout=2)
-                    except RuntimeError:
-                        cleanup_failed = True
-                    if reader.is_alive() and process.stdout:
-                        try:
-                            process.stdout.close()
-                        except OSError:
-                            cleanup_failed = True
-                        try:
-                            reader.join(timeout=2)
-                        except RuntimeError:
-                            cleanup_failed = True
-                    if reader.is_alive():
+                if reader is not None and reader.ident is not None:
+                    reader.join(timeout=2)
+                    if reader.is_alive() or not process.stdout.closed:
                         logging.getLogger(__name__).critical("PDF worker IPC cleanup unconfirmed")
                         cleanup_failed = True
-                        while reader.is_alive():
-                            reader.join(timeout=2)
-                if process.stdout:
+                        storage_safe = False
+                elif process.stdout:
                     try:
                         process.stdout.close()
                     except OSError:
@@ -343,7 +333,21 @@ def extract_pdf(data: bytes, cancelled: threading.Event | None = None) -> list[t
                 except OSError:
                     cleanup_failed = True
             if cleanup_failed:
-                raise PdfParserError("parser_cleanup_failed")
+                from app.documents.ingestion import retain_resource_admission
+                retain_resource_admission("PDF worker cleanup", primary)
+                if primary is None:
+                    raise PdfParserError("parser_cleanup_failed")
+    finally:
+        if storage_safe:
+            primary = sys.exception()
+            try:
+                shutil.rmtree(directory)
+            except OSError:
+                logging.getLogger(__name__).critical("PDF temporary storage removal unconfirmed")
+                from app.documents.ingestion import retain_resource_admission
+                retain_resource_admission("PDF temporary storage", primary)
+                if primary is None:
+                    raise PdfParserError("parser_cleanup_failed") from None
 
 
 def _write_result(result: dict) -> None:

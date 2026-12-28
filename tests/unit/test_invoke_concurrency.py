@@ -111,6 +111,7 @@ async def test_cancelled_invoke_releases_lease(monkeypatch):
 async def test_unconfirmed_cleanup_retains_lease(monkeypatch):
     from unittest.mock import Mock
     from app.core.budget import BudgetCleanupUnconfirmed
+    from app.documents.ingestion import ResourceCleanupUnconfirmed
 
     command = AsyncMock(side_effect=[1, 1])
     warning = Mock()
@@ -124,6 +125,11 @@ async def test_unconfirmed_cleanup_retains_lease(monkeypatch):
     command.assert_awaited_once()
     assert command.await_args.args[1] == rate_limiter.ACQUIRE_LEASE_SCRIPT
     warning.assert_called_once_with("invoke_lease_retained_unconfirmed_cleanup")
+    # Redis would accept a new lease after expiry. The process still refuses admission.
+    with pytest.raises(ResourceCleanupUnconfirmed):
+        async with rate_limiter.invoke_concurrency("different-user"):
+            pytest.fail("uncertain cleanup allowed new admission")
+    command.assert_awaited_once()
 
 
 async def test_ordinary_financial_uncertainty_releases_lease(monkeypatch):
@@ -138,3 +144,32 @@ async def test_ordinary_financial_uncertainty_releases_lease(monkeypatch):
 
     assert command.await_count == 2
     assert command.await_args_list[1].args[1] == rate_limiter.RELEASE_LEASE_SCRIPT
+
+
+async def test_real_redis_expiry_does_not_clear_unconfirmed_cleanup(monkeypatch):
+    import asyncio
+    from uuid import uuid4
+    from app.core.budget import BudgetCleanupUnconfirmed
+    from app.core.config import settings
+    from app.core.redis_client import redis_command
+    from app.documents.ingestion import ResourceCleanupUnconfirmed
+
+    if settings.local_redis_url != "redis://127.0.0.1:6379":
+        pytest.skip("requires explicitly isolated local Redis")
+    user = str(uuid4())
+    key = rate_limiter.limiter_key("invoke-concurrency", user)
+    monkeypatch.setattr(rate_limiter, "redis_command", redis_command)
+    monkeypatch.setattr(rate_limiter, "INVOKE_LEASE_SECONDS", 1)
+    try:
+        with pytest.raises(BudgetCleanupUnconfirmed):
+            async with rate_limiter.invoke_concurrency(user):
+                raise BudgetCleanupUnconfirmed()
+        async with asyncio.timeout(5):
+            while await redis_command("EVAL", "return redis.call('EXISTS', KEYS[1])", 1, key):
+                await asyncio.sleep(0.05)
+        with pytest.raises(ResourceCleanupUnconfirmed):
+            async with rate_limiter.invoke_concurrency(user):
+                pytest.fail("expired lease admitted work with unconfirmed cleanup")
+        assert await redis_command("EVAL", "return redis.call('EXISTS', KEYS[1])", 1, key) == 0
+    finally:
+        await redis_command("EVAL", "return redis.call('DEL', KEYS[1])", 1, key)

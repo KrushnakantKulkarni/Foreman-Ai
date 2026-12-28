@@ -3,7 +3,7 @@ Metering wrapper for LLM gateway calls.
 
 Intercepts LLM responses, calculates estimated cost, and writes
 a UsageLog entry to the database. Designed to be resilient:
-logging failures do not crash the LLM call.
+write failures preserve the response when session closure is confirmed.
 """
 
 import asyncio
@@ -16,7 +16,7 @@ from app.llm.models import LLMRequest, LLMResponse
 from app.llm.pricing import calculate_cost
 from app.db.models import UsageLog
 from app.db.session import AsyncSessionLocal
-from app.documents.ingestion import wait_for_cleanup
+from app.documents.ingestion import ResourceCleanupUnconfirmed, cleanup_resource
 from app.llm.embeddings import MODEL, BatchUsage
 
 logger = structlog.get_logger()
@@ -28,14 +28,6 @@ async def _record_usage(*, user_id, agent_id, provider, model, input_tokens, out
     """Return whether the independent session was safely closed."""
     usage_session = None
     closed = True
-
-    async def close_session():
-        try:
-            await usage_session.close()
-        except (Exception, asyncio.CancelledError):
-            logger.error("metering_cleanup_unconfirmed")
-            return False
-        return True
 
     try:
         async with asyncio.timeout(WRITE_TIMEOUT):
@@ -50,7 +42,7 @@ async def _record_usage(*, user_id, agent_id, provider, model, input_tokens, out
         logger.warning("metering_db_write_failed", error_type=type(exc).__name__)
     finally:
         if usage_session is not None:
-            closed = await wait_for_cleanup(asyncio.create_task(close_session()))
+            closed = await cleanup_resource(usage_session.close, "metering session", report_only=True)
     return closed
 
 
@@ -91,11 +83,13 @@ async def metered_chat(
     """Execute an LLM request and record usage on a best-effort basis."""
 
     response = await gateway.chat(request)
-    await _record_usage(
+    closed = await _record_usage(
         user_id=user_id, agent_id=agent_id, provider=response.provider or provider,
         model=response.model,
         input_tokens=response.usage.prompt_tokens,
         output_tokens=response.usage.completion_tokens,
     )
 
+    if not closed:
+        raise ResourceCleanupUnconfirmed()
     return response

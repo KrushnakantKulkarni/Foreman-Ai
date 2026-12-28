@@ -63,13 +63,24 @@ def initialize_audit() -> None:
     if not settings.audit_enabled:
         return
 
+    environments = {
+        "local": "development",
+        "test": "development",
+        "development": "development",
+        "staging": "staging",
+        "prod": "production",
+        "production": "production",
+    }
+    if settings.environment not in environments:
+        raise ValueError("Unsupported audit environment")
+
     os.environ["ROOTSIGN_BACKEND"] = "jsonl"
     os.environ["ROOTSIGN_DATA_DIR"] = settings.audit_data_dir
     os.environ["ROOTSIGN_ON_RECORD_LOSS"] = "fail"
 
     rootsign.init(
         agent="foreman",
-        environment="development",
+        environment=environments[settings.environment],
         framework="langgraph",
         risk_tier="high",
         permitted_tools=[

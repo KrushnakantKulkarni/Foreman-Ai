@@ -1,16 +1,14 @@
 """Bounded OpenAI embeddings for a document or a single query."""
 
 import asyncio
-import logging
 import math
 import struct
 from dataclasses import dataclass, replace
 
 from openai import APIError, APITimeoutError, AsyncOpenAI
 
-from app.core.budget import BudgetCleanupUnconfirmed, current_operation, reserve, settle, valid_count
-
-logger = logging.getLogger(__name__)
+from app.core.budget import current_operation, reserve, settle, valid_count
+from app.documents.ingestion import cleanup_resource, require_resource_capacity
 
 MODEL = "text-embedding-3-small"
 DIMENSIONS = 1536
@@ -87,7 +85,6 @@ async def embed_texts(
         raise EmbeddingTimeout("embedding_timeout")
     stage = current_operation("query", "document")
     client = AsyncOpenAI(api_key=api_key, timeout=BATCH_TIMEOUT, max_retries=0)
-    budget_cleanup_error = None
     try:
         vectors = []
         async with asyncio.timeout_at(deadline):
@@ -107,6 +104,7 @@ async def embed_texts(
                 if remaining <= 0:
                     raise TimeoutError
                 async with asyncio.timeout(min(BATCH_TIMEOUT, remaining)):
+                    require_resource_capacity()
                     response = await client.embeddings.with_raw_response.create(
                         input=batch, model=MODEL, dimensions=DIMENSIONS, encoding_format="float",
                     )
@@ -130,22 +128,15 @@ async def embed_texts(
                 vectors.extend(_validate_batch(payload.get("data"), len(batch)))
                 if clock() >= deadline:
                     raise TimeoutError
-    except BudgetCleanupUnconfirmed as exc:
-        budget_cleanup_error = exc
-        raise
     except (TimeoutError, APITimeoutError):
         raise EmbeddingTimeout("embedding_timeout") from None
     except APIError:
         raise EmbeddingError("embedding_provider_unavailable") from None
     finally:
-        try:
-            async with asyncio.timeout(BATCH_TIMEOUT):
-                await client.close()
-        except (Exception, asyncio.CancelledError):
-            if budget_cleanup_error is not None:
-                logger.error("Embedding cleanup unconfirmed after budget cleanup failure")
-                raise budget_cleanup_error from None
-            raise EmbeddingCleanupUnconfirmed("embedding_cleanup_unconfirmed") from None
+        await cleanup_resource(
+            client.close, "embedding provider", timeout=BATCH_TIMEOUT,
+            error=EmbeddingCleanupUnconfirmed("embedding_cleanup_unconfirmed"),
+        )
     if clock() >= deadline:
         raise EmbeddingTimeout("embedding_timeout")
     return vectors

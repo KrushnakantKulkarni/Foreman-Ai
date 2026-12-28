@@ -22,8 +22,11 @@ def create_access_token(user_id: uuid.UUID) -> str:
 
 def decode_access_token(token: str) -> dict:
     # Let ExpiredSignatureError and JWTError propagate naturally to the caller
-    payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[ALGORITHM])
+    payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[ALGORITHM], options={"require_exp": True})
     
+    if datetime.now(timezone.utc).timestamp() >= int(payload["exp"]):
+        raise ExpiredSignatureError("Signature has expired.")
+
     if "sub" not in payload:
         raise ValueError("Token missing sub claim")
         

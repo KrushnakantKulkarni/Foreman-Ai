@@ -1,12 +1,16 @@
 import os
 import sys
 import asyncio
+import ipaddress
+import socket
 
 import pytest
 import pytest_asyncio
 import httpx
 
 from sqlalchemy.engine import make_url
+from sqlalchemy import text
+from sqlalchemy.pool import NullPool
 from sqlalchemy.ext.asyncio import (
     create_async_engine,
     async_sessionmaker,
@@ -18,17 +22,36 @@ if sys.platform == "win32":
     )
 
 TEST_DATABASE_URL = os.environ["TEST_DATABASE_URL"]
+test_url = make_url(TEST_DATABASE_URL)
+expected_ports = {5433} if sys.platform == "win32" else {5433, 5432}
 
-if make_url(TEST_DATABASE_URL).database != "foreman_test":
-    raise RuntimeError(
-        "Tests must only run against foreman_test"
-    )
+if (
+    test_url.drivername != "postgresql+psycopg"
+    or test_url.host not in {"127.0.0.1", "::1", "localhost"}
+    or test_url.port not in expected_ports
+    or test_url.database != "foreman_test"
+    or test_url.query
+    or any(name.upper().startswith("PG") for name in os.environ)
+):
+    raise RuntimeError("Unsafe isolated PostgreSQL test target or environment")
+
+if "DATABASE_URL" in os.environ and make_url(os.environ["DATABASE_URL"]) != test_url:
+    raise RuntimeError("Application database environment mismatch")
 
 os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 
 from app.main import app
+from app.core.maintenance import maintenance_lock
 from app.db.models import Base
 from app.db.session import engine as app_engine
+from app.documents.ingestion import resource_admission_blocked
+
+
+@pytest.fixture(autouse=True)
+def clean_resource_admission():
+    resource_admission_blocked.clear()
+    yield
+    resource_admission_blocked.clear()
 
 
 @pytest.fixture(scope="session")
@@ -40,17 +63,17 @@ def anyio_backend():
 async def setup_and_teardown_db():
     """Recreate test tables for strict isolation."""
 
-    if app_engine.url != make_url(TEST_DATABASE_URL):
+    if app_engine.url != test_url:
         raise RuntimeError("Application database mismatch")
 
-    engine = create_async_engine(TEST_DATABASE_URL, echo=False)
+    engine = create_async_engine(TEST_DATABASE_URL, poolclass=NullPool, hide_parameters=True)
 
     try:
         async with engine.begin() as conn:
+            if await conn.scalar(text("SELECT current_database()")) != "foreman_test":
+                raise RuntimeError("Connected database is not foreman_test")
             await conn.run_sync(Base.metadata.drop_all)
             await conn.run_sync(Base.metadata.create_all)
-            from sqlalchemy import text
-
             await conn.execute(
                 text(
                     "INSERT INTO feature_flags (name, enabled) "
@@ -67,9 +90,53 @@ async def setup_and_teardown_db():
     finally:
         try:
             async with engine.begin() as conn:
+                if await conn.scalar(text("SELECT current_database()")) != "foreman_test":
+                    raise RuntimeError("Connected database is not foreman_test")
                 await conn.run_sync(Base.metadata.drop_all)
         finally:
             await engine.dispose()
+            await app_engine.dispose()
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def maintenance_worker(setup_and_teardown_db):
+    # Covers direct ASGITransport callers using the same real lock as lifespan.
+    async with maintenance_lock() as lock:
+        app.state.maintenance_lock = lock
+        try:
+            yield
+        finally:
+            app.state.maintenance_lock = None
+
+
+@pytest.fixture(autouse=True)
+def loopback_network_only(monkeypatch):
+    def check_host(host):
+        if host in (None, "localhost"):
+            return
+        try:
+            if ipaddress.ip_address(host).is_loopback:
+                return
+        except ValueError:
+            pass
+        raise AssertionError("External network access during backend test")
+
+    resolve = socket.getaddrinfo
+
+    def local_resolve(host, *args, **kwargs):
+        check_host(host)
+        return resolve(host, *args, **kwargs)
+
+    def restrict(connect):
+        def local_connect(sock, address):
+            if sock.family in {socket.AF_INET, socket.AF_INET6}:
+                check_host(address[0])
+            return connect(sock, address)
+        return local_connect
+
+    monkeypatch.setattr(socket, "getaddrinfo", local_resolve)
+    monkeypatch.setattr(socket.socket, "connect", restrict(socket.socket.connect))
+    monkeypatch.setattr(socket.socket, "connect_ex", restrict(socket.socket.connect_ex))
 
 
 @pytest_asyncio.fixture

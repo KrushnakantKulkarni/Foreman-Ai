@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import sys
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from threading import BoundedSemaphore
@@ -15,8 +16,11 @@ from app.core.demo_access import require_demo_access
 from app.core.rate_limiter import enforce_rate_limit
 from app.db.models import DocumentUpload
 from app.db.repository import DocumentRepository
-from app.db.session import AsyncSessionLocal
-from app.documents.ingestion import PreparedUpload, SpoolCleanupUnconfirmed, prepare_upload, wait_for_cleanup
+from app.db.session import AsyncSessionLocal, managed_session
+from app.documents.ingestion import (
+    PreparedUpload, ResourceCleanupUnconfirmed, SpoolCleanupUnconfirmed, cleanup_resource, prepare_upload,
+    require_resource_capacity, resource_admission_blocked, wait_for_cleanup,
+)
 from app.llm.embeddings import (
     MODEL, OPERATION_TIMEOUT, EmbeddingCleanupUnconfirmed, EmbeddingError, EmbeddingTimeout, embed_texts,
 )
@@ -77,10 +81,7 @@ async def _embedding_transaction(deadline: float):
                 raise _EmbeddingCommitUnconfirmed from None
     finally:
         # The operation timer must not interrupt rollback or connection return.
-        try:
-            await session.close()
-        except (Exception, asyncio.CancelledError):
-            raise EmbeddingCleanupUnconfirmed from None
+        await cleanup_resource(session.close, "embedding transaction", error=EmbeddingCleanupUnconfirmed())
 
 
 async def _fail_embedding(user_id: UUID, id: UUID, run_id: UUID) -> None:
@@ -132,6 +133,7 @@ async def embed_document(id: UUID, user_id: UUID = Depends(get_current_user)) ->
                 api_key = settings.openai_api_key
                 if not api_key or not api_key.strip():
                     raise HTTPException(503, detail={"code": "embedding_provider_unavailable"})
+                require_resource_capacity()
                 if not embedding_slots.acquire(blocking=False):
                     raise HTTPException(429, detail={"code": "embedding_capacity_exceeded"})
                 release_slot = True
@@ -165,13 +167,13 @@ async def embed_document(id: UUID, user_id: UUID = Depends(get_current_user)) ->
                     if isinstance(exc, BudgetCleanupUnconfirmed):
                         release_slot = False
                     raise
-                try:
-                    await _fail_embedding(user_id, id, run_id)
-                except EmbeddingCleanupUnconfirmed:
-                    raise
-                except Exception:
-                    logging.getLogger(__name__).error("Embedding failure state unconfirmed")
-                    raise HTTPException(503, detail={"code": "embedding_state_unavailable"}) from None
+                if not resource_admission_blocked.is_set():
+                    try:
+                        await _fail_embedding(user_id, id, run_id)
+                    except Exception as cleanup_error:
+                        logging.getLogger(__name__).error(
+                            "Embedding failure state unconfirmed (%s)", type(cleanup_error).__name__,
+                        )
                 if isinstance(exc, (HTTPException, asyncio.CancelledError)):
                     raise
                 if isinstance(exc, (EmbeddingTimeout, TimeoutError)):
@@ -192,14 +194,16 @@ async def embed_document(id: UUID, user_id: UUID = Depends(get_current_user)) ->
             raise HTTPException(503, detail={"code": "embedding_state_unavailable"}) from None
         finally:
             accounting_closed = await record_embedding_usage(usage, user_id=user_id)
-            if release_slot and accounting_closed:
+            if release_slot and accounting_closed and not resource_admission_blocked.is_set():
                 embedding_slots.release()
+            if not accounting_closed and sys.exception() is None:
+                raise ResourceCleanupUnconfirmed()
 
     return await wait_for_cleanup(asyncio.create_task(run()), cancelled.set)
 
 
 async def _persist(user_id: UUID, prepared: PreparedUpload, cancelled: asyncio.Event) -> DocumentMetadata:
-    async with AsyncSessionLocal.begin() as session:
+    async with managed_session(AsyncSessionLocal(), commit=True) as session:
         # The count needs a fresh snapshot after any wait for the user's lock.
         await session.connection(execution_options={"isolation_level": "READ COMMITTED"})
         await repository.lock_user(session, user_id=user_id)
@@ -226,10 +230,13 @@ async def _persist(user_id: UUID, prepared: PreparedUpload, cancelled: asyncio.E
 async def upload_document(
     request: Request, user_id: UUID = Depends(get_current_user),
 ) -> DocumentMetadata:
-    async with AsyncSessionLocal() as session:
+    async with managed_session(AsyncSessionLocal()) as session:
         await require_demo_access(session, user_id)
     if not upload_slots.acquire(blocking=False):
         raise HTTPException(429, detail={"code": "upload_capacity_exceeded"})
+    if resource_admission_blocked.is_set():
+        upload_slots.release()
+        require_resource_capacity()
     release_slot = True
     try:
         prepared = await prepare_upload(request)
@@ -241,7 +248,7 @@ async def upload_document(
         release_slot = False
         raise
     finally:
-        if release_slot:
+        if release_slot and not resource_admission_blocked.is_set():
             upload_slots.release()
 
 
@@ -251,14 +258,14 @@ async def list_documents(
     limit: int = Query(20, ge=1, le=50),
     offset: int = Query(0, ge=0),
 ) -> list[DocumentMetadata]:
-    async with AsyncSessionLocal() as session:
+    async with managed_session(AsyncSessionLocal()) as session:
         rows = await repository.list_uploads(session, user_id=user_id, limit=limit, offset=offset)
         return [_metadata(upload, count) for upload, count in rows]
 
 
 @router.get("/{id}")
 async def get_document(id: UUID, user_id: UUID = Depends(get_current_user)) -> DocumentMetadata:
-    async with AsyncSessionLocal() as session:
+    async with managed_session(AsyncSessionLocal()) as session:
         row = await repository.get_upload_with_chunk_count(session, id=id, user_id=user_id)
         if row is None:
             raise _not_found()
@@ -267,7 +274,7 @@ async def get_document(id: UUID, user_id: UUID = Depends(get_current_user)) -> D
 
 @router.delete("/{id}", status_code=204)
 async def delete_document(id: UUID, user_id: UUID = Depends(get_current_user)) -> Response:
-    async with AsyncSessionLocal() as session, session.begin():
+    async with managed_session(AsyncSessionLocal(), commit=True) as session:
         upload = await _lock_upload(session, user_id, id)
         await require_demo_access(session, user_id)
         if upload is None:

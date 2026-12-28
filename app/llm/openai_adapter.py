@@ -52,6 +52,9 @@ class OpenAIAdapter:
         
         self._client = AsyncOpenAI(**kwargs)
 
+    async def aclose(self) -> None:
+        await self._client.close()
+
     async def chat(self, request: LLMRequest) -> LLMResponse:
         """
         Send a chat completion request to OpenAI.

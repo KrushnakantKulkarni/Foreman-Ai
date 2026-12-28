@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import re
+import sys
 import threading
 import unicodedata
 from dataclasses import dataclass
@@ -37,8 +38,77 @@ def _error(status: int, code: str) -> HTTPException:
 
 
 class SpoolCleanupUnconfirmed(HTTPException):
+    def __init__(self, code="upload_cleanup_failed"):
+        super().__init__(503, detail={"code": code})
+
+
+class ResourceCleanupUnconfirmed(HTTPException):
     def __init__(self):
-        super().__init__(503, detail={"code": "upload_cleanup_failed"})
+        super().__init__(503, detail={"code": "resource_cleanup_unconfirmed"})
+
+
+# This latch is process-local. Clear it only by a verified shutdown and restart.
+resource_admission_blocked = threading.Event()
+_pending_cleanup = set()
+
+
+def retain_resource_admission(resource, primary=None):
+    resource_admission_blocked.set()
+    logging.getLogger(__name__).error(
+        "Resource cleanup unconfirmed for %s (primary: %s)", resource,
+        type(primary).__name__ if primary is not None else "none",
+    )
+
+
+def require_resource_capacity():
+    if resource_admission_blocked.is_set():
+        raise ResourceCleanupUnconfirmed()
+
+
+async def cleanup_resource(action, resource, *, timeout=5, error=None, report_only=False, on_failure=None):
+    """Bound the caller's wait without interrupting or abandoning resource cleanup."""
+    primary = sys.exception()
+
+    def finished(task):
+        _pending_cleanup.discard(task)
+        if not task.cancelled():
+            task.exception()
+
+    async def supervise():
+        async def run():
+            await action()
+
+        cleanup = asyncio.create_task(run())
+        try:
+            done, _ = await asyncio.wait({cleanup}, timeout=timeout)
+            if done:
+                cleanup.result()
+                return True
+            _pending_cleanup.add(cleanup)
+            cleanup.add_done_callback(finished)
+        except (Exception, asyncio.CancelledError):
+            pass
+        retain_resource_admission(resource, primary)
+        if on_failure is not None:
+            on_failure()
+        return False
+
+    supervisor = asyncio.create_task(supervise())
+    try:
+        confirmed = await wait_for_cleanup(supervisor)
+    except asyncio.CancelledError:
+        if primary is None or supervisor.cancelled():
+            raise
+        confirmed = supervisor.result()
+    if not confirmed and primary is None and not report_only:
+        raise (error if error is not None else ResourceCleanupUnconfirmed()) from None
+    return confirmed
+
+
+async def drain_cleanup(timeout=5):
+    if _pending_cleanup:
+        await asyncio.wait(tuple(_pending_cleanup), timeout=timeout)
+    return not _pending_cleanup and not resource_admission_blocked.is_set()
 
 
 class BoundedMultipartParser(MultiPartParser):
@@ -235,6 +305,9 @@ def _prepare(filename: str, data: bytes, cancelled: threading.Event | None = Non
         try:
             pages = extract_pdf(data, cancelled)
         except PdfParserError as exc:
+            if exc.code == "parser_cleanup_failed":
+                retain_resource_admission("PDF parser", exc.__cause__)
+                raise SpoolCleanupUnconfirmed(exc.code) from None
             status = 504 if exc.code == "parser_timeout" else 503 if exc.code.startswith("parser_") else 422
             raise _error(status, exc.code) from None
         for _, content in pages:
@@ -282,7 +355,14 @@ async def prepare_upload(request: Request) -> PreparedUpload:
     except (MultiPartException, MultipartParseError, ClientDisconnect, KeyError, ValueError):
         raise _error(422, "invalid_multipart") from None
     finally:
-        await _run_sync(parser.close_files)
+        primary = sys.exception()
+
+        async def close_spools():
+            closed = await cleanup_resource(lambda: asyncio.to_thread(parser.close_files), "multipart spool", report_only=True)
+            if not closed and primary is None:
+                raise SpoolCleanupUnconfirmed()
+
+        await wait_for_cleanup(asyncio.create_task(close_spools()))
 
     # Cancelling a task cannot terminate a worker thread; wait until processing
     # finishes even across repeated cancellations before propagating CancelledError.

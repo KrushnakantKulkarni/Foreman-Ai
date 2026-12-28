@@ -9,10 +9,16 @@ from redis.exceptions import RedisError
 from redis.retry import Retry
 
 from app.core.config import settings, validate_local_redis_url
+from app.documents.ingestion import cleanup_resource
 
 
 class RedisUnavailable(Exception):
     pass
+
+
+class RedisCleanupUnconfirmed(RedisUnavailable):
+    def __init__(self):
+        super().__init__("Redis operation failed")
 
 
 async def redis_command(*command):
@@ -44,11 +50,12 @@ async def redis_command(*command):
             raise ValueError("Invalid Redis timeout")
 
         async with asyncio.timeout(timeout):
-            async with httpx.AsyncClient(
+            client = httpx.AsyncClient(
                 timeout=timeout,
                 follow_redirects=False,
                 trust_env=False,
-            ) as client:
+            )
+            try:
                 response = await client.post(
                     url,
                     headers={
@@ -56,6 +63,9 @@ async def redis_command(*command):
                     },
                     json=list(command),
                 )
+            finally:
+                await cleanup_resource(client.aclose, "Redis HTTP client", timeout=timeout,
+                                       error=RedisCleanupUnconfirmed())
 
             response.raise_for_status()
             payload = response.json()
@@ -72,6 +82,7 @@ async def redis_command(*command):
     except (
         httpx.HTTPError,
         httpx.InvalidURL,
+        OSError,
         TimeoutError,
         ValueError,
         TypeError,
@@ -82,7 +93,6 @@ async def redis_command(*command):
 async def _native_redis_command(*command):
     timeout = settings.redis_timeout_seconds
     client = None
-    command_cancelled = False
     try:
         if settings.environment != "local":
             raise ValueError("Native Redis is local-only")
@@ -107,15 +117,9 @@ async def _native_redis_command(*command):
                     return "PONG"
                 raise ValueError("Invalid PING response")
             return result
-    except asyncio.CancelledError:
-        command_cancelled = True
-        raise
     except (RedisError, TimeoutError, OSError, ValueError, TypeError):
         raise RedisUnavailable("Redis operation failed") from None
     finally:
         if client is not None:
-            try:
-                await asyncio.wait_for(client.aclose(), timeout=timeout)
-            except (RedisError, TimeoutError, OSError):
-                if not command_cancelled:
-                    raise RedisUnavailable("Redis operation failed") from None
+            await cleanup_resource(client.aclose, "native Redis client", timeout=timeout,
+                                   error=RedisCleanupUnconfirmed())
