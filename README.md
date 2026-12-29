@@ -22,7 +22,7 @@ Walkthrough video pending. It will cover adding a document, asking a question wi
 
 <!-- DEMO_VIDEO: Insert the published walkthrough link here. -->
 
-[Architecture](#architecture) · [Agent execution](#agent-execution-and-human-approval) · [RAG](#retrieval-augmented-generation-rag) · [Verification](#verification) · [Deployment](#deployment-and-recovery) · [Local development](#local-development)
+[Architecture](#architecture) · [Agent execution](#agent-execution-and-human-approval) · [RAG](#retrieval-augmented-generation-rag) · [Verification](#verification) · [Deployment](#deployment-and-recovery) · [Local development](#local-development) · [Acknowledgments](#acknowledgments--special-thanks)
 
 ## Architecture
 
@@ -271,6 +271,12 @@ node --import ./tests/ts-loader.mjs --test "tests/*.test.mjs"
 npm run lint
 npm run build
 ```
+
+## Acknowledgments & Special Thanks
+
+Special thanks to **[Olasile Abolade](https://github.com/oabolade)** ([@oabolade](https://github.com/oabolade)) and **[RootSign](https://github.com/Providex-AI/rootsign)** by Providex AI.
+
+Foreman AI integrates **RootSign 0.7.0** (configured with its JSONL backend and strict fail policy) to record sanitized, tamper-evident execution evidence for authorized knowledge-base retrieval and approved simulated email calls—preserving action hashes, correlation identifiers, and session seals while keeping authorization and human approval inside Foreman AI. See [RootSign integration and verification](docs/rootsign-integration.md) for architecture, privacy boundaries, and verification details.
 
 ## Author
 
