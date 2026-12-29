@@ -72,10 +72,28 @@ def chat_counts(provider, model, payload):
         inputs, outputs = usage.get("input_tokens"), usage.get("output_tokens")
         # Additional usage categories need their own approved pricing.
         if usage.keys() - {"input_tokens", "output_tokens", "cache_creation_input_tokens",
-                           "cache_read_input_tokens", "service_tier"}:
+                           "cache_read_input_tokens", "service_tier", "cache_creation",
+                           "inference_geo", "output_tokens_details", "speed"}:
+            return None
+        if usage.get("inference_geo", "global") != "global" or usage.get("speed", "standard") != "standard":
             return None
         for key in ("cache_creation_input_tokens", "cache_read_input_tokens"):
             if key in usage and not (valid_count(usage[key]) and usage[key] == 0):
+                return None
+        if "cache_creation" in usage:
+            cache = usage["cache_creation"]
+            if (type(cache) is not dict
+                    or cache.keys() != {"ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"}
+                    or any(not valid_count(count) or count != 0 for count in cache.values())
+                    or "cache_creation_input_tokens" not in usage):
+                return None
+        if "output_tokens_details" in usage:
+            details = usage["output_tokens_details"]
+            if type(details) is not dict or details.keys() != {"thinking_tokens"}:
+                return None
+            thinking = details["thinking_tokens"]
+            # Thinking is already included in the billed output total.
+            if not valid_count(thinking) or not valid_count(outputs) or thinking > outputs:
                 return None
     elif provider == "openai":
         if payload.get("service_tier") not in (None, "default"):

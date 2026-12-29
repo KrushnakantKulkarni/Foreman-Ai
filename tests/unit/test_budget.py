@@ -77,6 +77,53 @@ def test_chat_counts_validation(provider, model, payload, expected):
     assert chat_counts(provider, model, payload) == expected
 
 
+def test_anthropic_counts_include_thinking_once():
+    model = "claude-haiku-5-5"
+    assert chat_counts("anthropic", model, {"model": model, "usage": {
+        "input_tokens": 18, "output_tokens": 4, "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 0, "service_tier": "standard", "inference_geo": "global",
+        "speed": "standard", "cache_creation": {
+            "ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0,
+        }, "output_tokens_details": {"thinking_tokens": 4},
+    }}) == (18, 4)
+
+
+@pytest.mark.parametrize("overrides", [
+    {"speed": "fast"},
+    {"speed": None},
+    {"inference_geo": "us"},
+    {"inference_geo": False},
+    {"iterations": []},
+    {"server_tool_use": {"web_search_requests": 1}},
+    {"cache_creation_input_tokens": False},
+    {"cache_read_input_tokens": 1},
+    {"cache_creation_input_tokens": 1, "cache_creation": {
+        "ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0}},
+    {"cache_creation": {"ephemeral_5m_input_tokens": 1, "ephemeral_1h_input_tokens": 0}},
+    {"cache_creation": {"ephemeral_5m_input_tokens": False, "ephemeral_1h_input_tokens": 0}},
+    {"cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0, "extra": 0}},
+    {"cache_creation": None},
+    {"output_tokens_details": []},
+    {"output_tokens_details": {"thinking_tokens": 0, "extra": 0}},
+    {"output_tokens_details": {"thinking_tokens": False}},
+    {"output_tokens_details": {"thinking_tokens": -1}},
+    {"output_tokens_details": {"thinking_tokens": 5}},
+    {"output_tokens_details": {"thinking_tokens": 0}, "output_tokens": "4"},
+])
+def test_anthropic_rejects_unsupported_or_malformed_usage(overrides):
+    usage = {"input_tokens": 18, "output_tokens": 4, "cache_creation_input_tokens": 0, **overrides}
+    model = "claude-haiku-5-5"
+    assert chat_counts("anthropic", model, {"model": model, "usage": usage}) is None
+
+
+def test_anthropic_requires_aggregate_for_cache_breakdown():
+    model = "claude-haiku-5-5"
+    usage = {"input_tokens": 18, "output_tokens": 4, "cache_creation": {
+        "ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0,
+    }}
+    assert chat_counts("anthropic", model, {"model": model, "usage": usage}) is None
+
+
 @pytest.mark.parametrize("value", [-1, "0.0001", "Infinity", "NaN", True, 2**63, "", "1e6"])
 def test_invalid_settings(value):
     with pytest.raises(ValidationError):

@@ -11,7 +11,7 @@ from app.agents import execution
 from app.api.routes import threads
 from app.auth.tokens import create_access_token
 from app.core.config import settings
-from app.db.models import Approval, Thread, ToolCall, User, UsageLog
+from app.db.models import Approval, BudgetReservation, Thread, ToolCall, User, UsageLog
 from app.llm import anthropic_adapter
 from app.llm.models import LLMResponse, Usage
 
@@ -251,6 +251,61 @@ async def test_anthropic_text_invoke(
     await assert_metered_usage(
         db_session, thread_id, "anthropic"
     )
+
+
+@pytest.mark.parametrize("overrides,expected_status,expected_microusd", [
+    ({}, "settled", 4),
+    ({"speed": "fast"}, "uncertain", None),
+    ({"inference_geo": "us"}, "uncertain", None),
+    ({"cache_creation_input_tokens": 1, "cache_creation": {
+        "ephemeral_1h_input_tokens": 0, "ephemeral_5m_input_tokens": 1,
+    }}, "uncertain", None),
+    ({"output_tokens_details": {"thinking_tokens": 5}}, "uncertain", None),
+    ({"iterations": []}, "uncertain", None),
+])
+async def test_anthropic_live_usage_shape_settlement(
+    client, db_session, owned_api_thread, provider_clients, monkeypatch,
+    overrides, expected_status, expected_microusd,
+):
+    headers, thread_id = owned_api_thread
+    _, sdk, openai = provider_clients
+    model = "claude-haiku-5-5"
+    monkeypatch.setattr(settings, "llm_model", model)
+    # Billing metadata captured in staging, with synthetic parsed text for the HTTP path.
+    usage = {
+        "input_tokens": 18,
+        "output_tokens": 4,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "cache_creation": {"ephemeral_1h_input_tokens": 0, "ephemeral_5m_input_tokens": 0},
+        "inference_geo": "global",
+        "service_tier": "standard",
+        "speed": "standard",
+        "output_tokens_details": {"thinking_tokens": 0},
+        **overrides,
+    }
+    parsed = SimpleNamespace(
+        model=model,
+        content=[SimpleNamespace(type="text", text="ok")],
+        usage=SimpleNamespace(input_tokens=18, output_tokens=4),
+    )
+    raw_create = AsyncMock(return_value=SimpleNamespace(
+        http_response=Mock(json=Mock(return_value={"container": None, "model": model, "usage": usage})),
+        parse=AsyncMock(return_value=parsed),
+    ))
+    sdk.messages.with_raw_response.create = raw_create
+
+    response = await client.post(f"/threads/{thread_id}/invoke", headers=headers, json={"message": "hello"})
+
+    assert response.status_code == 200, response.text
+    raw_create.assert_awaited_once()
+    openai.assert_not_called()
+    reservation = (await db_session.scalars(select(BudgetReservation))).one()
+    assert (reservation.status, reservation.settled_microusd) == (expected_status, expected_microusd)
+    assert reservation.reserved_microusd > 4
+    assert (reservation.settled_at is None) == (expected_status == "uncertain")
+    recorded = (await db_session.scalars(select(UsageLog))).one()
+    assert (recorded.input_tokens, recorded.output_tokens) == (18, 4)
 
 
 @pytest.mark.asyncio
