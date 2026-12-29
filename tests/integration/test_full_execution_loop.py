@@ -1076,6 +1076,11 @@ async def test_sensitive_http_execution_loop(
             "run_id": str(run_id),
             "status": "idle",
             "approval_decision": decision,
+            "email_deliveries": [{
+                "approval_id": str(approval_id),
+                "delivery_mode": "simulated",
+                "delivery_outcome": "simulated" if decision else "rejected",
+            }],
         }
 
         duplicate = await client.post(
