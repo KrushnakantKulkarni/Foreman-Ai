@@ -119,20 +119,25 @@ def _approval_outcome(entry: tuple) -> tuple[object, object, str, dict, dict] | 
             return None
         if tool_name == "send_email":
             # Validate actual send_email handler contract; omit email content/headers from history.
-            if (
-                set(result) != {"status", "to", "subject"}
-                or result.get("status") != "mocked"
-                or result.get("to") != arguments.get("to")
-                or result.get("subject") != arguments.get("subject")
-                or not all(isinstance(result[k], str) and result[k].strip() for k in ("to", "subject"))
+            if set(result) == {"status"} and result["status"] in ("provider_accepted", "rejected"):
+                outcome = {
+                    "tool": tool_name, "outcome": result["status"],
+                    "executed": True, "delivery": "real",
+                }
+            elif (
+                set(result) == {"status", "to", "subject"}
+                and result["status"] == "mocked"
+                and all(
+                    isinstance(result[key], str) and result[key].strip() and result[key] == arguments.get(key)
+                    for key in ("to", "subject")
+                )
             ):
+                outcome = {
+                    "tool": tool_name, "outcome": "simulated_delivery",
+                    "executed": True, "delivery": "simulated",
+                }
+            else:
                 return None
-            outcome = {
-                "tool": tool_name,
-                "outcome": "simulated_delivery",
-                "executed": True,
-                "delivery": "simulated",
-            }
         else:
             outcome = {
                 "tool": tool_name,

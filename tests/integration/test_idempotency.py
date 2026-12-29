@@ -246,6 +246,7 @@ async def test_http_idempotency(
     }
 
     if operation == "resume":
+        expected["run_id"] = str(run_id)
         expected["approval_decision"] = True
     elif operation == "expire":
         expected["execution_outcome"] = "expired"

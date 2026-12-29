@@ -1,9 +1,11 @@
 import base64
 import json
+import re
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import Field, field_validator, model_validator
+from email_validator import EmailNotValidError, validate_email
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -42,6 +44,16 @@ def _looks_like_der(value: str) -> bool:
         return size == len(data) - 2
     count = size - 128
     return 1 <= count <= 4 and int.from_bytes(data[2:2 + count], "big") == len(data) - 2 - count
+
+
+def is_single_mailbox(value: str) -> bool:
+    if not value or len(value) > 255 or not value.isprintable() or value != value.strip():
+        return False
+    try:
+        validate_email(value, check_deliverability=False, allow_smtputf8=False)
+    except EmailNotValidError:
+        return False
+    return True
 
 
 class Settings(BaseSettings):
@@ -99,6 +111,29 @@ class Settings(BaseSettings):
         if type(value) is int or (isinstance(value, str) and value.isascii() and value.isdecimal()):
             return value
         raise ValueError("Budget must be a whole number of micro-USD")
+
+    email_delivery_mode: Literal["simulated", "real"] = "simulated"
+    email_recipient_allowlist: list[str] = Field(default_factory=list, repr=False)
+    mailgun_sandbox_domain: str = ""
+    mailgun_region: Literal["us", "eu"] = "us"
+    mailgun_api_key: SecretStr | None = Field(default=None, repr=False)
+
+    @model_validator(mode="after")
+    def validate_email_delivery(self):
+        if self.email_delivery_mode == "real":
+            key = self.mailgun_api_key.get_secret_value() if self.mailgun_api_key else ""
+            allowlist = self.email_recipient_allowlist
+            if (
+                not re.fullmatch(r"sandbox[a-z0-9]{1,56}\.mailgun\.org", self.mailgun_sandbox_domain)
+                or not self.audit_enabled
+                or not key or not key.isascii() or not key.isprintable()
+                or any(char.isspace() for char in key)
+                or not 1 <= len(allowlist) <= 5
+                or len(set(allowlist)) != len(allowlist)
+                or not all(is_single_mailbox(address) for address in allowlist)
+            ):
+                raise ValueError("Invalid live email configuration")
+        return self
 
     audit_enabled: bool = False
     audit_data_dir: str = "~/.foreman/audit"

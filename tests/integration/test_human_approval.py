@@ -667,6 +667,11 @@ async def test_authorized_resume(
             "thread_id": str(thread_id),
             "status": "idle",
             "approval_decision": decision,
+            "email_deliveries": [{
+                "approval_id": str(identity["approval_ids"][0]),
+                "delivery_mode": "simulated",
+                "delivery_outcome": "simulated" if decision else "rejected",
+            }],
         }
 
         approval = await session.scalar(
@@ -1213,6 +1218,11 @@ async def test_resume_http_success(
             "run_id": payload["run_id"],
             "status": "idle",
             "approval_decision": decision,
+            "email_deliveries": [{
+                "approval_id": str(identity["approval_ids"][0]),
+                "delivery_mode": "simulated",
+                "delivery_outcome": "simulated" if decision else "rejected",
+            }],
         }
 
         duplicate = await client.post(

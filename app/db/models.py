@@ -36,11 +36,22 @@ class User(Base):
     is_demo: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("false")
     )
+    verified_email: Mapped[str | None] = mapped_column(String(255))
+    email_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     demo_expires_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
+
+    __table_args__ = (
+        CheckConstraint(
+            "(verified_email IS NULL AND email_verified_at IS NULL) OR "
+            "(verified_email IS NOT NULL AND verified_email = email AND email_verified_at IS NOT NULL)",
+            name="ck_users_mailbox_verification",
+        ),
+    )
+
 
 class Agent(Base):
     __tablename__ = "agents"
@@ -97,6 +108,42 @@ class Approval(Base):
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     execution_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     executed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    delivery_mode: Mapped[str | None] = mapped_column(String(12))
+    __table_args__ = (
+        CheckConstraint("delivery_mode IN ('simulated', 'real')", name="ck_approvals_delivery_mode"),
+    )
+
+
+class EmailDeliveryReservation(Base):
+    __tablename__ = "email_delivery_reservations"
+
+    # Retain the quota and reconciliation record if a user deletes the agent
+    # that owns the thread and approval.
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    approval_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    run_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    admission_date: Mapped[date] = mapped_column(Date, nullable=False)
+    admitted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    dispatch_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    outcome: Mapped[str] = mapped_column(String(20), nullable=False)
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    provider_message_id: Mapped[str | None] = mapped_column(String(255))
+
+    __table_args__ = (
+        UniqueConstraint("user_id", name="uq_email_delivery_user"),
+        UniqueConstraint("approval_id", name="uq_email_delivery_approval"),
+        CheckConstraint(
+            "(outcome = 'uncertain' AND provider_message_id IS NULL) OR "
+            "(outcome = 'rejected' AND settled_at IS NOT NULL AND provider_message_id IS NULL) OR "
+            "(outcome = 'provider_accepted' AND dispatch_started_at IS NOT NULL "
+            "AND settled_at IS NOT NULL AND provider_message_id IS NOT NULL)",
+            name="ck_email_delivery_outcome",
+        ),
+        Index("ix_email_delivery_admission_date", "admission_date"),
+    )
+
 
 class UsageLog(Base):
     __tablename__ = "usage_logs"

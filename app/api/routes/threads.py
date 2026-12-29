@@ -17,6 +17,7 @@ from app.checkpointer.postgres_saver import get_checkpointer
 from app.core.budget import paid_stage
 from app.core.config import settings
 from app.core.demo_access import require_demo_access
+from app.core.email_delivery import EmailMode, EmailOutcome, read_email_outcomes, validate_real_email
 from app.core.feature_flags import require_invokes_enabled
 from app.core.idempotency import find_replay
 from app.core.maintenance import INTERRUPTED_EXECUTION
@@ -222,6 +223,8 @@ class ApprovalProposal(BaseModel):
     decided_at: datetime | None
     execution_started_at: datetime | None
     executed_at: datetime | None
+    delivery_mode: EmailMode | None
+    delivery_outcome: EmailOutcome | None
 
 
 class ThreadApprovalsResponse(BaseModel):
@@ -276,6 +279,12 @@ async def get_thread_approvals(
             run_id=run_id,
         )
 
+    email_outcomes = await read_email_outcomes(
+        session,
+        current_user,
+        [approval.id for approval, tool_call in rows
+         if tool_call.tool_name == "send_email" and approval.delivery_mode == "real"],
+    )
     now = datetime.now(timezone.utc)
     proposals = []
     actionable = (
@@ -286,6 +295,17 @@ async def get_thread_approvals(
 
     for approval, tool_call in rows:
         arguments = {}
+        delivery_mode = None
+        delivery_outcome = None
+
+        if tool_call.tool_name == "send_email":
+            delivery_mode = approval.delivery_mode or "simulated"
+            if approval.status == "rejected":
+                delivery_outcome = "rejected"
+            elif delivery_mode == "real":
+                delivery_outcome = email_outcomes.get(approval.id)
+            elif approval.executed_at is not None and tool_call.result is not None:
+                delivery_outcome = "simulated"
 
         valid_arguments = (
             tool_call.tool_name == "send_email"
@@ -304,6 +324,11 @@ async def get_thread_approvals(
                 key: tool_call.arguments[key]
                 for key in ("to", "subject", "body")
             }
+            if delivery_mode == "real":
+                try:
+                    validate_real_email(arguments)
+                except HTTPException:
+                    valid_arguments = False
 
         expired = (
             approval.status == "pending"
@@ -330,6 +355,8 @@ async def get_thread_approvals(
             decided_at=approval.decided_at,
             execution_started_at=approval.execution_started_at,
             executed_at=approval.executed_at,
+            delivery_mode=delivery_mode,
+            delivery_outcome=delivery_outcome,
         ))
 
     return ThreadApprovalsResponse(
@@ -619,7 +646,23 @@ class ResumeRequest(BaseModel):
     decision: bool = Field(strict=True)
 
 
-@router.post("/{thread_id}/resume")
+class EmailDeliverySummary(BaseModel):
+    approval_id: UUID
+    delivery_mode: EmailMode
+    delivery_outcome: EmailOutcome
+
+
+class ResumeResponse(BaseModel):
+    thread_id: UUID
+    status: str
+    run_id: UUID
+    approval_decision: bool
+    email_deliveries: list[EmailDeliverySummary] | None = None
+
+
+@router.post(
+    "/{thread_id}/resume", response_model=ResumeResponse, response_model_exclude_none=True,
+)
 async def resume_agent_thread(
     thread_id: UUID,
     request: ResumeRequest,

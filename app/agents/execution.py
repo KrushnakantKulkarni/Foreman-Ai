@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from functools import partial
 
 from app.agents.history import (
     active_approval_evidence,
@@ -29,8 +30,9 @@ from app.db.repository import (
     ThreadRepository,
 )
 from app.core.config import settings
+from app.core.email_delivery import deliver_reserved_email, reserve_email, validate_real_email
 from app.core.budget import BudgetError
-from app.db.models import BudgetReservation
+from app.db.models import BudgetReservation, EmailDeliveryReservation
 from app.db.session import rollback_session
 from app.documents.ingestion import require_resource_capacity, resource_admission_blocked
 from app.core.rate_limiter import active_timeout
@@ -59,6 +61,7 @@ async def execution_lifecycle(
     user_id,
     run_id,
     uncertain=False,
+    email_reservation_id: UUID | None = None,
     idempotency: dict | None = None,
 ):
     outer_timeout = active_timeout.get()
@@ -81,6 +84,13 @@ async def execution_lifecycle(
         if await _rollback_bounded(session):
             try:
                 async with asyncio.timeout(CLEANUP_TIMEOUT_SECONDS):
+                    if outcome == "failed" and email_reservation_id is not None:
+                        email_outcome = await session.scalar(
+                            select(EmailDeliveryReservation.outcome)
+                            .where(EmailDeliveryReservation.id == email_reservation_id)
+                        )
+                        if email_outcome not in ("provider_accepted", "rejected"):
+                            outcome = "outcome_unknown"
                     if outcome == "failed":
                         unresolved = await session.scalar(select(BudgetReservation.id).where(
                             BudgetReservation.user_id == user_id, BudgetReservation.operation_id == run_id,
@@ -274,8 +284,15 @@ async def invoke_thread(
                 if call["name"] not in allowed_tools:
                     raise ToolExecutionError("Tool not allowed")
 
+            delivery_mode = settings.email_delivery_mode
+            if delivery_mode == "real" and any(call["name"] == "send_email" for call in tool_calls):
+                if len(tool_calls) != 1:
+                    raise HTTPException(422, detail={"code": "email_invalid_payload"})
+                validate_real_email(tool_calls[0]["arguments"])
+
             approval_ids = await approval_repo.record_interruption(
                 session,
+                email_delivery_mode=delivery_mode,
                 thread_id=thread_id,
                 user_id=user_id,
                 interrupt_id=interruption.id,
@@ -534,7 +551,7 @@ async def resume_thread(
                 ):
                     raise ValueError("Invalid sensitive tool arguments")
 
-            prepared.append((tool.handler, dict(arguments)))
+            prepared.append((tool.name, tool.handler, dict(arguments)))
 
         now = datetime.now(timezone.utc)
 
@@ -561,8 +578,14 @@ async def resume_thread(
 
         expired_ids = []
         rejected_ids = []
+        email_deliveries = []
+        reservation_id = None
 
-        for approval in approvals:
+        if decision and any(approval.delivery_mode == "real" for approval in approvals):
+            if len(tool_calls) != 1 or len(approvals) != 1 or prepared[0][0] != "send_email":
+                raise HTTPException(422, detail={"code": "email_invalid_payload"})
+
+        for approval, (name, _, arguments) in zip(approvals, prepared, strict=True):
             approval_id = approval.id
             if expire or (not decision and approval.expires_at <= now):
                 changed = await approval_repo.expire_pending(
@@ -586,6 +609,12 @@ async def resume_thread(
                 )
                 if not decision:
                     rejected_ids.append(approval_id)
+                    if name == "send_email":
+                        email_deliveries.append({
+                            "approval_id": str(approval_id),
+                            "delivery_mode": approval.delivery_mode or "simulated",
+                            "delivery_outcome": "rejected",
+                        })
 
             if not changed:
                 raise ValueError("Approval decision conflict")
@@ -601,6 +630,12 @@ async def resume_thread(
 
                 if not claimed:
                     raise ValueError("Execution claim conflict")
+
+                if approval.delivery_mode == "real":
+                    reservation_id = await reserve_email(
+                        session, user_id=user_id, approval_id=approval_id,
+                        run_id=run_id, arguments=arguments,
+                    )
 
         if idempotency is not None:
             replay = await reserve_request(
@@ -633,14 +668,16 @@ async def resume_thread(
         thread_id=thread_id,
         user_id=user_id,
         run_id=run_id,
-        uncertain=decision,
+        uncertain=decision and reservation_id is None,
+        email_reservation_id=reservation_id,
         idempotency=idempotency,
     ):
         if decision:
-            for approval_id, (handler, arguments) in zip(
-                expected_ids, prepared, strict=True
-            ):
+            for approval_id, (_, handler, arguments) in zip(expected_ids, prepared, strict=True):
                 require_resource_capacity()
+                if reservation_id is not None:
+                    handler = partial(deliver_reserved_email, reservation_id=reservation_id, user_id=user_id)
+
                 result = await execute_audited(
                     tool_name="send_email",
                     handler=handler,
@@ -651,6 +688,15 @@ async def resume_thread(
                     approval_id=approval_id,
                 )
 
+                delivery_outcome = result["status"] if reservation_id is not None else "simulated"
+                if delivery_outcome == "uncertain":
+                    raise HTTPException(502, detail={"code": "email_delivery_uncertain"})
+
+                email_deliveries.append({
+                    "approval_id": str(approval_id),
+                    "delivery_mode": "real" if reservation_id is not None else "simulated",
+                    "delivery_outcome": delivery_outcome,
+                })
                 await approval_repo.complete_execution(
                     session,
                     approval_id=approval_id,
@@ -703,6 +749,8 @@ async def resume_thread(
                 "run_id": str(run_id),
                 "approval_decision": decision,
             }
+            if email_deliveries:
+                response["email_deliveries"] = email_deliveries
 
         if idempotency is not None:
             await complete_request(

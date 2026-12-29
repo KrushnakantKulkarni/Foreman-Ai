@@ -49,6 +49,8 @@ const baseProposal = {
   decided_at: null,
   execution_started_at: null,
   executed_at: null,
+  delivery_mode: 'simulated',
+  delivery_outcome: null,
 }
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0))

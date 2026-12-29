@@ -39,8 +39,12 @@ async def execute_audited(
         nonlocal result
 
         result = await execute_handler()
-
-        return {"status": "completed"}
+        evidence = {"status": "completed"}
+        if tool_name == "send_email" and isinstance(result, dict) and result.get("status") in (
+            "provider_accepted", "rejected", "uncertain",
+        ):
+            evidence["delivery_outcome"] = result["status"]
+        return evidence
 
     async with rootsign.session(
         user_id=str(user_id),

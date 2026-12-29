@@ -8,7 +8,8 @@ import * as contracts from '../src/api/contracts.ts'
 import { ApiError, safeMessage } from '../src/api/errors.ts'
 const id = '12345678-1234-1234-1234-123456789abc', run = '12345678-1234-1234-1234-123456789abd', aid = '12345678-1234-1234-1234-123456789abe'
 const thread = { id, agent_id: id, status: 'waiting_approval', run_id: run, execution_outcome: null, execution_error_code: null, created_at: '2026-01-01', updated_at: '2026-01-01' }
-const row = { id: aid, tool_name: 'send_email', arguments: { to: 'a', subject: 'b', body: 'c' }, status: 'pending', expired: false, expires_at: '2099-01-01', decided_at: null, execution_started_at: null, executed_at: null }
+const row = { id: aid, tool_name: 'send_email', arguments: { to: 'a', subject: 'b', body: 'c' }, status: 'pending', expired: false, expires_at: '2099-01-01', decided_at: null, execution_started_at: null, executed_at: null, delivery_mode: 'simulated', delivery_outcome: null }
+const realRow = { ...row, arguments: { to: 'verified@example.com', subject: 'Demo subject', body: 'Plain text body' }, delivery_mode: 'real' }
 const batch = { thread_id: id, run_id: run, status: 'waiting_approval', actionable: true, approvals: [row] }
 const tick = () => new Promise(resolve => setTimeout(resolve, 0))
 function find(node, predicate) {
@@ -98,4 +99,123 @@ test('eligible blocked run offers explicit recovery without invoking', async () 
   const h = harness(); h.setThread({ ...thread, status: 'blocked', execution_error_code: 'other_error' }); h.setBatch({ ...batch, status: 'blocked', actionable: false, approvals: [] }); await h.start()
   button(h.render(), 'Recover execution').props.onClick(); await tick(); await tick()
   assert.equal(h.counts().recoveries, 1); assert.equal(h.counts().invocations, 0)
+})
+
+function collectText(node) {
+  if (node == null || typeof node === 'boolean') return ''
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(collectText).join(' ')
+  if (typeof node.type === 'function') return collectText(node.type(node.props ?? {}))
+  return collectText(node.props?.children)
+}
+const flush = async () => { for (let i = 0; i < 6; i++) await tick() }
+
+test('simulated and real email proposals are visually distinct and display mode, recipient, subject and body', async () => {
+  const sim = harness(); await sim.start()
+  const simTree = sim.render()
+  const simText = collectText(simTree)
+  assert.match(simText, /Simulated email/)
+  assert.match(simText, /no external email provider will be contacted/i)
+  assert.ok(find(simTree, n => typeof n.props?.className === 'string' && n.props.className.includes('conversation-proposal--simulated')))
+
+  const real = harness(); real.setBatch({ ...batch, approvals: [realRow] }); await real.start()
+  const realTree = real.render()
+  const realText = collectText(realTree)
+  assert.match(realText, /Real email/)
+  assert.match(realText, /verified@example\.com/)
+  assert.match(realText, /Demo subject/)
+  assert.match(realText, /Plain text body/)
+  assert.match(realText, /does not confirm inbox delivery/i)
+  assert.ok(find(realTree, n => typeof n.props?.className === 'string' && n.props.className.includes('conversation-proposal--real')))
+})
+
+test('mode change between review and confirm blocks approval dispatch', async () => {
+  const h = harness(); await h.start()
+  const tree = h.render()
+  h.setBatch({ ...batch, approvals: [realRow] })
+  button(tree, 'Approve batch').props.onClick(); await tick(); await tick()
+  assert.equal(h.counts().decisions, 0)
+  const notice = find(h.render(), n => n.type?.name === 'ErrorNotice')
+  assert.ok(notice); assert.match(notice.props.error.message, /changed/i)
+})
+
+test('oversized real email payload disables approval', async () => {
+  const h = harness()
+  h.setBatch({ ...batch, approvals: [{ ...realRow, arguments: { ...realRow.arguments, subject: 'x'.repeat(201) } }] })
+  await h.start()
+  assert.equal(button(h.render(), 'Approve batch').props.disabled, true)
+})
+
+test('persisted email delivery outcomes remain visible after leaving waiting_approval', async () => {
+  const cases = [
+    { mode: 'simulated', outcome: 'simulated', label: /Simulated/, detail: /no external email provider was contacted/i },
+    { mode: 'real', outcome: 'provider_accepted', label: /Accepted by email provider/, detail: /does not confirm inbox delivery/i },
+    { mode: 'real', outcome: 'rejected', label: /Rejected/, detail: /no email was sent/i },
+    { mode: 'real', outcome: 'uncertain', label: /Outcome uncertain/, detail: /Do not retry/i },
+  ]
+  for (const c of cases) {
+    const h = harness()
+    h.setThread({ ...thread, status: c.outcome === 'uncertain' ? 'blocked' : 'idle', execution_outcome: c.outcome })
+    h.setBatch({
+      ...batch,
+      status: c.outcome === 'uncertain' ? 'blocked' : 'idle',
+      actionable: false,
+      approvals: [{ ...realRow, status: c.outcome === 'rejected' ? 'rejected' : 'executed', delivery_mode: c.mode, delivery_outcome: c.outcome, decided_at: '2026-12-29T10:00:00Z', executed_at: c.outcome === 'rejected' ? null : '2026-12-29T10:00:01Z' }],
+    })
+    await h.start()
+    const text = collectText(h.render())
+    assert.match(text, /Email delivery results/)
+    assert.match(text, c.label)
+    assert.match(text, c.detail)
+  }
+})
+
+test('missing demo permission directs user to request demo access', async () => {
+  const h = harness({}, false); await h.start()
+  const tree = h.render()
+  assert.ok(find(tree, n => n.type === 'a' && n.props?.to === '/request-demo'))
+})
+
+test('B009 error codes explain authorization, quotas, disabled mode and uncertain delivery', async () => {
+  const expected = [
+    [403, 'email_demo_required', /demo access/i],
+    [403, 'email_recipient_not_authorized', /recipient is not authorized/i],
+    [422, 'email_invalid_payload', /255.*200.*4,000/i],
+    [409, 'email_user_quota_exhausted', /allowance is exhausted/i],
+    [429, 'email_daily_quota_exhausted', /daily email delivery limit/i],
+    [503, 'email_delivery_disabled', /currently disabled/i],
+    [502, 'email_delivery_uncertain', /Do not retry/i],
+  ]
+  for (const [status, code, pattern] of expected) {
+    let refreshes = 0
+    let activeThread = thread
+    let activeBatch = { ...batch, approvals: [realRow] }
+    const h = harness({
+      getThread: async () => activeThread,
+      getApprovals: async () => { refreshes++; return activeBatch },
+      resume: async () => {
+        if (code === 'email_delivery_uncertain') {
+          activeThread = { ...thread, status: 'blocked', execution_outcome: 'outcome_unknown' }
+          activeBatch = { ...batch, status: 'blocked', actionable: false, approvals: [{ ...realRow, status: 'executing', delivery_outcome: 'uncertain', decided_at: '2026-12-29T10:00:00Z' }] }
+        }
+        throw new ApiError({ status, code, message: code, requestId: 'req-1' })
+      },
+    })
+    await h.start()
+    const before = refreshes
+    button(h.render(), 'Approve batch').props.onClick(); await flush()
+    const tree = h.render()
+    const errText = collectText(tree)
+    assert.match(errText, pattern)
+    assert.ok(refreshes > before)
+    if (code === 'email_demo_required') {
+      const notice = find(tree, n => n.type?.name === 'ErrorNotice')
+      assert.ok(notice && find(notice.type(notice.props), n => n.type === 'a' && n.props?.to === '/request-demo'))
+    }
+    if (code === 'email_delivery_uncertain') {
+      assert.ok(button(tree, 'I reviewed the refreshed state'))
+      assert.match(errText, /Email delivery results/)
+      assert.match(errText, /Outcome uncertain/)
+    }
+  }
 })

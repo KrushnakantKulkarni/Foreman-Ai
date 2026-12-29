@@ -381,6 +381,7 @@ class ApprovalRepository:
         interrupt_id: str,
         tool_calls: list[dict],
         run_id: uuid.UUID | None = None,
+        email_delivery_mode: str = "simulated",
     ) -> list[uuid.UUID]:
         from app.tools.registry import get_tool
 
@@ -468,6 +469,7 @@ class ApprovalRepository:
                 tool_call_id=tool_call.id,
                 status="pending",
                 run_id=thread.run_id,
+                delivery_mode=email_delivery_mode if call["name"] == "send_email" else None,
                 expires_at=(
                     datetime.now(timezone.utc)
                     + timedelta(hours=24)

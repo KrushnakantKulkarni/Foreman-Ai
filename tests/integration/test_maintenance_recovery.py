@@ -16,7 +16,7 @@ from app.api.routes import threads
 from app.auth.tokens import create_access_token
 from app.checkpointer.postgres_saver import setup_checkpointer
 from app.core.maintenance import INTERRUPTED_EXECUTION, MaintenanceRefused, maintenance_lock
-from app.db.models import Agent, Approval, BudgetReservation, Document, DocumentUpload, FeatureFlag, IdempotencyKey, Thread, ToolCall, User
+from app.db.models import Agent, Approval, BudgetReservation, Document, DocumentUpload, EmailDeliveryReservation, FeatureFlag, IdempotencyKey, Thread, ToolCall, User
 from app.db.repository import DocumentRepository
 from app.db.session import engine
 from app.main import app, lifespan
@@ -138,6 +138,11 @@ async def test_execution_exact_recovery_and_rollback(client, setup_and_teardown_
                                        key_hash=key, request_hash="PRIVATE-EVIDENCE", status=status,
                                        response_body={"value": "PRIVATE-EVIDENCE"} if status == "completed" else None))
         session.add(reservation(owner, run, "invoke"))
+        now = datetime.now(timezone.utc)
+        session.add(EmailDeliveryReservation(
+            user_id=owner, approval_id=approval_id, run_id=run,
+            admission_date=now.date(), admitted_at=now, dispatch_started_at=now, outcome="uncertain",
+        ))
         (await session.get(FeatureFlag, "INVOKES_ENABLED")).enabled = False
 
     original = await checkpoint(tid, create=True)
@@ -186,6 +191,9 @@ async def test_execution_exact_recovery_and_rollback(client, setup_and_teardown_
         assert (await session.get(ToolCall, tool_id)).arguments == {"test": "PRIVATE-EVIDENCE"}
         ledger = (await session.scalars(select(BudgetReservation))).one()
         assert (ledger.operation_id, ledger.status, ledger.reserved_microusd) == (run, "uncertain", 90)
+        email = (await session.scalars(select(EmailDeliveryReservation))).one()
+        assert (email.approval_id, email.outcome, email.settled_at) == (approval_id, "uncertain", None)
+        assert email.dispatch_started_at is not None
         assert not (await session.get(FeatureFlag, "INVOKES_ENABLED")).enabled
     assert await checkpoint(tid) == original
 
