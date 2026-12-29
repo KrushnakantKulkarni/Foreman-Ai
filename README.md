@@ -14,7 +14,7 @@ Foreman AI is a web app that helps teams find answers in their own documents and
 
 **[Explore the Foreman AI portfolio](https://foreman-ai-platform.vercel.app/)**
 
-The public portfolio is a static walkthrough. The interactive application on Google Cloud is restricted to approved testers. Hosted AI calls are currently disabled (`INVOKES_ENABLED=false`), and unrestricted production release is **NO-GO**.
+The public portfolio is a static walkthrough. The interactive application on Google Cloud is restricted to approved testers. Hosted AI calls are currently disabled (`INVOKES_ENABLED=false`), email delivery is simulated, and unrestricted production release is **NO-GO**.
 
 ## Demonstration video
 
@@ -52,6 +52,7 @@ flowchart TB
         Tools --> Audit[("RootSign audit archive")]
     end
 
+    Tools -->|"Verified, approved and quota-reserved email"| Mailgun["Mailgun sandbox; real delivery default-off"]
     Admission --> Redis["Upstash Redis REST"]
     Admission --> Claude["Anthropic chat and synthesis"]
     Admission --> OpenAI["OpenAI embeddings"]
@@ -77,12 +78,15 @@ flowchart TD
     Validate -->|"Sensitive action"| Pause["Persist approval and checkpoint"]
     Pause --> Decision{"Human decision"}
     Decision -->|"Reject"| Rejected["Record rejection"]
-    Decision -->|"Approve"| Execute["Execute simulated email and record audit event"]
+    Decision -->|"Approve"| EmailGate["Check mode, verified recipient and email admission"]
+    EmailGate --> Execute["Execute approved email and record audit event"]
     Rejected --> Result
     Execute --> Result
 ```
 
-The supported Anthropic tool paths are `search_knowledge_base` and `send_email`. An allowed knowledge-base search can run automatically. The email handler requires explicit approval and simulates delivery. Approval decisions, checkpoints and idempotency records support safe continuation and replay handling. RootSign tool recording applies when auditing is enabled.
+The supported Anthropic tool paths are `search_knowledge_base` and `send_email`. An allowed knowledge-base search can run automatically. Email requires explicit human approval and defaults to simulated delivery. Controlled real delivery uses Mailgun's sandbox and additionally requires an active owner-approved demo account, operator-verified account mailbox, exact recipient allowlist, enabled invocation admission and mandatory RootSign auditing.
+
+Real delivery reserves one lifetime attempt per approved demo user and at most three admitted attempts globally per UTC day in PostgreSQL before dispatch. The runtime cannot verify mailboxes or delete/reset email reservations. Duplicate and uncertain outcomes preserve consumed allowance and require operator reconciliation. Approval decisions, checkpoints and idempotency records support safe continuation and replay handling. [B009 qualification and limitations](docs/b009-qualification.md) · [Database privilege boundaries](docs/b009-email-database-privileges.md)
 
 ## Retrieval-Augmented Generation (RAG)
 
@@ -146,18 +150,19 @@ sequenceDiagram
 
 ### RootSign auditing and interrupted work
 
-RootSign records sanitized metadata for authorized retrieval and simulated email execution, including user, thread, run and approval identifiers where applicable. The hosted canary verified the retrieval record's chain and seal. The release uses the JSONL audit backend. [RootSign integration and verification](docs/rootsign-integration.md)
+RootSign records sanitized metadata for authorized retrieval and approved email execution, including user, thread, run and approval identifiers where applicable. The hosted retrieval and controlled real-email canaries verified their audit chains and seals. The release uses the JSONL audit backend. [RootSign integration and verification](docs/rootsign-integration.md)
 
 Operator recovery in `scripts/recover-interrupted.py` coordinates with the worker through PostgreSQL and checks target identity and shutdown preconditions. Execution recovery marks the affected run's outcome unknown and preserves its checkpoint, approval evidence and unsettled exposure. Embedding recovery marks the interrupted attempt failed while preserving existing vectors and its unsettled reservation.
 
 ## Verification
 
-These results apply to the private staging candidate listed below. The live canary exercised a small synthetic document during a controlled window.
+The results below distinguish the existing RAG baseline from B009 private staging. The RAG canary exercised a small synthetic document; the separately authorized B009 canary exercised one real sandbox email.
 
 | Check | Result |
 | --- | --- |
 | Hosted functionality and security | Authentication, CSRF, tenant isolation, workspace management, rate limits and controlled document uploads passed qualification. |
 | Hosted RAG | Anthropic chat and synthesis, plus OpenAI document and query embeddings, produced a grounded answer with a source citation. All four provider calls settled. RootSign verification passed. |
+| B009 controlled email | Runtime `3422c55`: 146 focused tests and all seven approval-loop variants passed. One real sandbox attempt was accepted, settled and RootSign-verified; the recipient manually confirmed the exact message in Gmail Spam with a sender authentication warning (reported SPF/DKIM pass, DMARC alignment failure/quarantine). One received message reconciles with the ledger and Mailgun Accepted/Delivered lifecycle events. Inbox placement and production sender authentication remain unqualified. [Qualification scope and deliverability limitation](docs/b009-qualification.md) |
 | Financial and Redis boundaries | The financial kill switch and staging Redis isolation were verified. |
 | Interrupted work | The two targeted execution and embedding recovery cases passed on isolated PostgreSQL 16.15 with pgvector 0.8.6 and Redis 7.4. |
 | Deployment recovery | Staging reboot and automatic API startup, HTTPS readiness, coordinated backup, isolated restore and certificate renewal were verified. |
@@ -276,7 +281,7 @@ npm run build
 
 Special thanks to **[Olasile Abolade](https://github.com/oabolade)** ([@oabolade](https://github.com/oabolade)) and **[RootSign](https://github.com/Providex-AI/rootsign)** by Providex AI.
 
-Foreman AI integrates **RootSign 0.7.0** (configured with its JSONL backend and strict fail policy) to record sanitized, tamper-evident execution evidence for authorized knowledge-base retrieval and approved simulated email calls—preserving action hashes, correlation identifiers, and session seals while keeping authorization and human approval inside Foreman AI. See [RootSign integration and verification](docs/rootsign-integration.md) for architecture, privacy boundaries, and verification details.
+Foreman AI integrates **RootSign 0.7.0** (configured with its JSONL backend and strict fail policy) to record sanitized, tamper-evident execution evidence for authorized knowledge-base retrieval and approved email calls (simulated by default, with restricted sandbox delivery)—preserving action hashes, correlation identifiers, and session seals while keeping authorization and human approval inside Foreman AI. See [RootSign integration and verification](docs/rootsign-integration.md) for architecture, privacy boundaries, and verification details.
 
 ## Author
 

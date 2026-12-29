@@ -30,7 +30,7 @@ Authenticated approval
 -> Atomic execution claim
 -> Database commit
 -> RootSign session
--> Mock email execution
+-> Simulated email or quota-reserved real sandbox delivery
 -> Sanitized action record
 -> Session seal
 -> Persist execution result
@@ -45,7 +45,7 @@ Authenticated approval
 
 ## Configuration
 
-Auditing is disabled by default.
+Auditing is disabled by default for local development. B009 real delivery requires auditing to be enabled and fails closed without it.
 
 Enable local auditing using environment variables:
 
@@ -71,7 +71,7 @@ Each audited execution records:
 - Thread ID
 - Run ID
 - Approval ID, when applicable
-- Sanitized completion status
+- Sanitized completion status and real-email delivery outcome
 - Action hashes
 - Session seal
 
@@ -147,6 +147,12 @@ Verified scenarios:
 - Session-close persistence failure
 - Durable execution claims after audit failure
 
+## B009 private staging verification
+
+On 29 December 2026, runtime `3422c55` completed the seven parameterized approval-loop variants and the full 146-case focused suite with zero failures, errors or skips. One separately authorized real Mailgun sandbox attempt then completed through the normal approval, reservation and RootSign execution path without paid AI calls or retries. Its reservation settled as `provider_accepted`, and the correlated session seal verified VALID offline under the service identity and again after isolated backup restore.
+
+The recipient manually confirmed the exact message and sandbox sender in Gmail Spam, with a sender authentication warning. The owner reported SPF PASS, DKIM PASS and DMARC FAIL for domain alignment with quarantine policy. Gmail's Message-ID matches the ledger's provider ID; owner-supplied Mailgun Logs show Accepted and Delivered lifecycle events for the same message, with SMTP `2.0.0 OK DMARC:Quarantine` and a delivered SMTP identifier matching Gmail headers. One received message is confirmed, with no evidence of a second send. Inbox placement and production sender authentication remain unqualified. [B009 qualification](b009-qualification.md)
+
 ## SDK compatibility feedback
 
 On Windows, capturing CLI output through a Python
@@ -161,8 +167,8 @@ The test subprocess explicitly uses UTF-8 encoding.
 
 ## Limitations
 
-- Email execution is mocked.
-- JSONL auditing is local and opt-in.
+- Email is simulated by default. One separately approved B009 sandbox canary was accepted and received in Gmail Spam with a sender authentication warning; production deliverability remains unqualified.
+- JSONL auditing is locally stored and opt-in for simulated/local work; it is mandatory for real email delivery.
 - Multi-worker production safety is not established.
 - Local storage is unsuitable for ephemeral deployments
   without durable storage configuration.
