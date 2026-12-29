@@ -36,10 +36,10 @@ class User(Base):
     is_demo: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("false")
     )
-    verified_email: Mapped[str | None] = mapped_column(String(255))
-    email_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    verified_email: Mapped[str | None] = mapped_column(String(255), server_default=text("NULL"))
+    email_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), server_default=text("NULL"))
     demo_expires_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
+        DateTime(timezone=True), nullable=True, server_default=text("NULL")
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
