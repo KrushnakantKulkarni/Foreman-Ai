@@ -27,13 +27,12 @@ function RequestDemoPage() {
     catch (cause) { setError(safeMessage(cause)); setFields(validationFields(cause, ['name', 'email', 'reason'])); if (cause instanceof ApiError && cause.problem.retryAfter) cooldown.start(cause.problem.retryAfter) }
     finally { submitLock.current = false; setBusy(false) }
   }
-  return <PublicPageLayout eyebrow="03 / access request" title="Request demo access." description="Demo access requires an existing Foreman account using the same email address. An owner must approve a request before execution access is granted."><form className="public-form" onSubmit={submit} noValidate>
+  return <PublicPageLayout variant="demo" footer={<div className="public-form-links public-demo-links"><span>Need an account?</span><Link to="/register">Register</Link><Link to="/login">Login</Link></div>} eyebrow="03 / access request" title="Request demo access." description="Demo access requires an existing Foreman account using the same email address. An owner must approve a request before execution access is granted."><form className="public-form" onSubmit={submit} noValidate>
     {accepted && <FormFeedback kind="success">Your request was accepted for review. This does not confirm approval, access, or email delivery.</FormFeedback>}{error && <FormFeedback>{error}{cooldown.retrySeconds > 0 && ` Try again in ${cooldown.retrySeconds} seconds.`}</FormFeedback>}
-    <FormField label="Name" name="name" autoComplete="name" required minLength={1} maxLength={100} value={name} error={fields.name} onChange={(e) => setName(e.target.value)} />
-    <FormField label="Account email" name="email" type="email" autoComplete="email" required maxLength={255} value={email} error={fields.email} onChange={(e) => setEmail(e.target.value)} />
-    <TextAreaField label="Reason for access" id="reason" required minLength={1} maxLength={1000} value={reason} error={fields.reason} onChange={(e) => setReason(e.target.value)} />
+    <FormField placeholder="Enter your full name" label="Name" name="name" autoComplete="name" required minLength={1} maxLength={100} value={name} error={fields.name} onChange={(e) => setName(e.target.value)} />
+    <FormField placeholder="Enter your account email" label="Account email" name="email" type="email" autoComplete="email" required maxLength={255} value={email} error={fields.email} onChange={(e) => setEmail(e.target.value)} />
+    <TextAreaField placeholder="Tell us why you need demo access and what you would like to explore." label="Reason for access" id="reason" required minLength={1} maxLength={1000} value={reason} error={fields.reason} onChange={(e) => setReason(e.target.value)} />
     <p className="public-note">Approved demo access is limited to 24 hours from approval. This form does not grant access.</p><button className="public-submit" disabled={busy || cooldown.retrySeconds > 0} aria-busy={busy}>{busy ? 'Submitting…' : 'Submit request'}</button>
-    <div className="public-form-links"><span>Need an account?</span><Link to="/register">Register</Link><Link to="/login">Login</Link></div>
   </form></PublicPageLayout>
 }
 export default RequestDemoPage

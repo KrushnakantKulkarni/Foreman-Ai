@@ -30,9 +30,9 @@ function RegisterPage() {
   }
   return <PublicPageLayout eyebrow="01 / create account" title="Start with a secure account." description="Registration creates an account. Execution access is granted separately by backend permissions."><form className="public-form" onSubmit={submit} noValidate>
     {error && <FormFeedback>{error}{cooldown.retrySeconds > 0 && ` Try again in ${cooldown.retrySeconds} seconds.`}</FormFeedback>}
-    <FormField label="Email" name="email" type="email" autoComplete="email" required maxLength={255} value={email} error={fields.email} onChange={(e) => setEmail(e.target.value)} />
-    <PasswordField label="Password" name="password" autoComplete="new-password" required minLength={12} maxLength={72} value={password} error={fields.password} onChange={(e) => setPassword(e.target.value)} />
-    <PasswordField label="Confirm password" name="confirm" autoComplete="new-password" required value={confirm} error={fields.confirm} onChange={(e) => setConfirm(e.target.value)} />
+    <FormField icon="email" placeholder="Enter your email" label="Email" name="email" type="email" autoComplete="email" required maxLength={255} value={email} error={fields.email} onChange={(e) => setEmail(e.target.value)} />
+    <PasswordField placeholder="Enter your password" label="Password" name="password" autoComplete="new-password" required minLength={12} maxLength={72} value={password} error={fields.password} onChange={(e) => setPassword(e.target.value)} />
+    <PasswordField placeholder="Re-enter password" label="Confirm password" name="confirm" autoComplete="new-password" required value={confirm} error={fields.confirm} onChange={(e) => setConfirm(e.target.value)} />
     <p className="public-note">Passwords must fit within the 72-byte UTF-8 limit.</p>
     <button className="public-submit" disabled={busy || cooldown.retrySeconds > 0} aria-busy={busy}>{busy ? 'Creating account…' : 'Create account'}</button>
     <div className="public-form-links"><span>Already registered?</span><Link to="/login">Login</Link><Link to="/request-demo">Request demo access</Link></div>

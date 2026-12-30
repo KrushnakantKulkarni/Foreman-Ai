@@ -37,11 +37,12 @@ function LoginPage() {
   }
   const showUnconfirmedLogout = unconfirmedLogout || (Boolean((location.state as { logoutFailed?: boolean } | null)?.logoutFailed) && !logoutConfirmed)
   return <PublicPageLayout eyebrow="02 / authenticated entry" title="Return to the control room." description="Sign in to view your account and the permissions currently reported by Foreman."><form className="public-form" onSubmit={submit} noValidate>
+    <div className="public-panel-heading"><h2>Welcome back</h2><p>Sign in to access your Foreman control room.</p></div>
     {(location.state as { registered?: boolean } | null)?.registered && <FormFeedback kind="success">Account created. Sign in to continue.</FormFeedback>}
     {showUnconfirmedLogout && <FormFeedback>Local access was cleared, but server logout could not be confirmed. Your secure refresh cookie may remain; signing in again explicitly is required before session restoration can resume.</FormFeedback>}
     {error && <FormFeedback>{error}{cooldown.retrySeconds > 0 && ` Try again in ${cooldown.retrySeconds} seconds.`}</FormFeedback>}
-    <FormField label="Email" name="email" type="email" autoComplete="username" required maxLength={255} value={email} error={fields.email} onChange={(e) => setEmail(e.target.value)} />
-    <PasswordField label="Password" name="password" autoComplete="current-password" required maxLength={72} value={password} error={fields.password} onChange={(e) => setPassword(e.target.value)} />
+    <FormField icon="email" placeholder="you@company.com" label="Email" name="email" type="email" autoComplete="username" required maxLength={255} value={email} error={fields.email} onChange={(e) => setEmail(e.target.value)} />
+    <PasswordField placeholder="Enter your password" label="Password" name="password" autoComplete="current-password" required maxLength={72} value={password} error={fields.password} onChange={(e) => setPassword(e.target.value)} />
     <button className="public-submit" disabled={busy || cooldown.retrySeconds > 0} aria-busy={busy}>{busy ? 'Signing in…' : 'Login'}</button>
     <div className="public-form-links"><span>New to Foreman?</span><Link to="/register">Create account</Link><Link to="/request-demo">Request demo access</Link></div>
   </form></PublicPageLayout>

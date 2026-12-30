@@ -36,3 +36,41 @@
 .public-loading a { color: var(--color-accent); }
 @media (max-width: 760px) { .public-shell { width: min(100% - (2 * var(--layout-gutter-mobile)), 42rem); padding: 3rem 0; grid-template-columns: 1fr; gap: 1.5rem; } .public-intro { padding-top: 0; } .public-intro h1 { margin: .75rem 0; } .public-account { width: min(100% - (2 * var(--layout-gutter-mobile)), 42rem); padding: 2rem 0; } .public-account-grid { grid-template-columns: 1fr; } .public-nav-links { gap: .8rem; } .public-nav-links a, .public-nav-button { font-size: .65rem; } }
 @media (prefers-reduced-motion: reduce) { .public-page *, .public-page *::before, .public-page *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; animation-duration: .01ms !important; } }
+
+/* Authentication pages only; Account shares some of the base public classes. */
+.public-page { background: radial-gradient(ellipse at 75% 45%, #191c1a 0%, #0b0d0d 66%); }
+.public-page .public-shell { width: min(calc(100% - 2 * var(--layout-gutter)), 90rem); min-height: calc(100svh - 6rem); padding: clamp(3rem, 8vh, 6rem) 0; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: center; gap: clamp(3rem, 8vw, 8rem); }
+.public-page .public-intro { padding: 0; min-width: 0; }
+.public-page .public-intro h1 { max-width: 12ch; font-size: clamp(2.6rem, 5vw, 5rem); line-height: 1.05; letter-spacing: -.04em; }
+.public-page .public-intro > p:last-child { font-size: clamp(1rem, 1.4vw, 1.2rem); line-height: 1.65; }
+.public-page--demo .public-intro h1 { max-width: none; font-family: Georgia, serif; font-weight: 400; letter-spacing: -.025em; }
+.public-panel-column { min-width: 0; }
+.public-page .public-form-panel { border-radius: .6rem; background: #171a19; padding: clamp(1.5rem, 4vw, 3.25rem); box-shadow: 0 1.5rem 3rem rgb(0 0 0 / 22%); }
+.public-page .public-form { gap: 1.35rem; }
+.public-panel-heading { margin-bottom: .5rem; }
+.public-panel-heading h2 { font-size: clamp(2rem, 3vw, 2.8rem); letter-spacing: -.035em; line-height: 1.1; }
+.public-panel-heading p { margin-top: .65rem; color: var(--color-text-muted); }
+.public-page .public-field label { font: 600 .75rem var(--font-sans); letter-spacing: .1em; }
+.public-page .public-field input, .public-page .public-field textarea { min-height: 3.5rem; border-radius: .35rem; background: #101211; }
+.public-page .public-field textarea { min-height: 7rem; }
+.public-page .public-input-wrap input { padding-right: .8rem; }
+.public-page .public-input-wrap:has(.public-visibility) input { padding-right: 5rem; }
+.public-page .public-input-wrap input.public-input--icon { padding-left: 3rem; }
+.public-field-icon { position: absolute; left: 1rem; top: 50%; width: 1.2rem; height: 1.2rem; transform: translateY(-50%); color: var(--color-text-muted); pointer-events: none; }
+.public-page .public-visibility { font: 600 .85rem var(--font-sans); }
+.public-page .public-submit { min-height: 3.5rem; border-radius: .35rem; }
+.public-page .public-form-links { padding-top: .6rem; line-height: 1.5; }
+.public-page .public-demo-links { justify-content: center; padding: 1.5rem 0 0; }
+.public-page .public-note, .public-page .public-feedback, .public-page .public-field-error { overflow-wrap: anywhere; }
+.public-page :is(a, button):focus-visible { outline: 2px solid var(--color-accent); outline-offset: 3px; }
+@media (max-width: 760px) {
+  .public-page .public-shell { width: min(calc(100% - 2 * var(--layout-gutter-mobile)), 42rem); min-height: 0; grid-template-columns: minmax(0, 1fr); gap: 2rem; padding: 3rem 0; }
+  .public-page .public-intro h1 { max-width: none; font-size: clamp(2.5rem, 10vw, 4rem); }
+  .public-page .industrial-nav__inner { flex-wrap: wrap; gap: .5rem; padding: .45rem 0; }
+  .public-page .public-nav-links { align-items: center; gap: .25rem; }
+  .public-page .public-nav-links a, .public-page .public-nav-button { display: inline-flex; align-items: center; min-height: 2.75rem; padding: 0 .45rem; white-space: nowrap; }
+  .public-page .public-visibility { right: .25rem; min-width: 2.75rem; min-height: 2.75rem; display: inline-flex; align-items: center; justify-content: center; padding: 0 .5rem; }
+  .public-page .public-input-wrap:has(.public-visibility) input { padding-right: 4.15rem; }
+  .public-page .public-form-links { align-items: center; gap: 0 .75rem; }
+  .public-page .public-form-links a { display: inline-flex; align-items: center; min-height: 2.75rem; }
+}
