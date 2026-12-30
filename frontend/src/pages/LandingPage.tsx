@@ -1,5 +1,7 @@
 import ArchitectureSection from '../components/landing/ArchitectureSection'
+import BuilderSection from '../components/landing/BuilderSection'
 import ClosingCTA from '../components/landing/ClosingCTA'
+import DemosSection from '../components/landing/DemosSection'
 import GovernedContext from '../components/landing/GovernedContext'
 import IndustrialFooter from '../components/landing/IndustrialFooter'
 import IndustrialHero from '../components/landing/IndustrialHero'
@@ -8,11 +10,11 @@ import ExecutionRoom from '../components/landing/ExecutionRoom'
 import SimulationProvider from '../components/landing/simulation/SimulationProvider'
 import '../components/landing/IndustrialLanding.css'
 
-function LandingPage() {
+function LandingPage({ portfolioMode = false }: { portfolioMode?: boolean }) {
   return (
     <SimulationProvider>
       <div className="industrial-page">
-        <IndustrialNavbar />
+        <IndustrialNavbar portfolioMode={portfolioMode} />
         <main id="top">
           <div className="industrial-container"><IndustrialHero /></div>
           <ExecutionRoom />
@@ -22,9 +24,11 @@ function LandingPage() {
             <p className="evidence-note">History is generated only by the browser-local simulation above. It is illustrative evidence, not production telemetry or immutable audit storage.</p>
           </section>
           <ArchitectureSection />
-          <ClosingCTA />
+          {portfolioMode && <DemosSection />}
+          {portfolioMode && <BuilderSection />}
+          <ClosingCTA portfolioMode={portfolioMode} />
         </main>
-        <IndustrialFooter />
+        <IndustrialFooter portfolioMode={portfolioMode} />
       </div>
     </SimulationProvider>
   )

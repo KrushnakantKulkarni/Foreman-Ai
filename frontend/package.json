@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "build:portfolio": "tsc -b && vite build --config vite.portfolio.config.ts",
+    "preview:portfolio": "vite preview --config vite.portfolio.config.ts",
     "lint": "eslint .",
     "preview": "vite preview"
   },
