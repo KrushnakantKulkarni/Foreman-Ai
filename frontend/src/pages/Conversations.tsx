@@ -81,6 +81,24 @@ export function ConversationList() {
     {error != null && <ErrorNotice error={error} />}<section className="ws-panel"><div className="ws-panel-head"><h2>Conversation history</h2><button onClick={retry} disabled={busy || loading}>Refresh list</button></div>{loading && currentThreads === null ? <p role="status">Loading conversations…</p> : error != null && currentThreads === null ? <div role="alert"><p>Conversations could not be loaded.</p><button onClick={retry} disabled={busy || loading}>Try again</button></div> : currentThreads === null ? <p role="status">Loading conversations…</p> : currentThreads.length === 0 ? <p>No conversations on this page.</p> : <><ul className="ws-list">{currentThreads.map(t => <li key={t.id}><Link to={`/workspace/conversations/${t.id}`}><strong>{agents.find(a => a.id === t.agent_id)?.name ?? 'Agent'} / {t.id}</strong><span>{t.status} · {new Date(t.created_at).toLocaleString()}</span></Link></li>)}</ul>{error != null && <button onClick={retry} disabled={busy || loading}>Try again</button>}</>}<div className="ws-actions"><button disabled={offset === 0 || busy || loading} onClick={() => setOffset(n => Math.max(0, n - pageSize))}>Previous</button><span>Offset {offset}</span><button disabled={!currentThreads || currentThreads.length < pageSize || offset + pageSize > 10000 || busy || loading} onClick={() => setOffset(n => n + pageSize)}>Next</button></div></section></>
 }
 
+function ExecutionSnapshot({ thread, loading }: { thread: Thread; loading: boolean }) {
+  const { status, run_id, execution_outcome, execution_error_code } = thread
+  return <section className="ws-panel execution-snapshot" aria-labelledby="execution-snapshot-title">
+    <h2 id="execution-snapshot-title">Execution state</h2>
+    {loading && <p role="status">Refreshing execution state. Showing the last reported values.</p>}
+    <dl className="execution-schematic">
+      <div className={status === 'waiting_approval' ? 'execution-gate' : undefined}>
+        <dt>{status === 'waiting_approval' ? 'Human authorization' : 'Thread status'}</dt>
+        <dd>{status === 'waiting_approval' ? 'Waiting for approval' : status}</dd>
+      </div>
+      <div><dt>Run</dt><dd>{run_id ?? 'No run ID available'}</dd></div>
+      <div><dt>Reported outcome</dt><dd>{execution_outcome ?? 'No outcome reported'}</dd></div>
+    </dl>
+    <p className="execution-record">Conversation: {thread.id}</p>
+    {execution_error_code && <p className="execution-record">Execution error: {execution_error_code}</p>}
+  </section>
+}
+
 export function ConversationDetail() {
   const { threadId: rawThreadId = '' } = useParams(); const { request, state } = useAuth()
   const validThreadId = isAgentId(rawThreadId)
@@ -90,7 +108,8 @@ export function ConversationDetail() {
   const marker = useOperationState(userId, threadId)
   const recoverMarker = useOperationState(userId, threadId, recoveryState)
   const [thread, setThread] = useState<Thread | null>(null); const [messages, setMessages] = useState<Message[] | null>(null); const [approvals, setApprovals] = useState<Approvals | null>(null)
-  const [offset, setOffset] = useState(0); const [draft, setDraft] = useState(''); const [error, setError] = useState<unknown>(null); const [historyError, setHistoryError] = useState<unknown>(null)
+  const [offset, setOffset] = useState(0); const [draft, setDraft] = useState(''); const [mutationError, setMutationError] = useState<unknown>(null); const [historyError, setHistoryError] = useState<unknown>(null)
+  const [refreshError, setRefreshError] = useState<unknown>(null)
   const [busy, setBusy] = useState(false); const [loading, setLoading] = useState(validThreadId); const [unresolved, setUnresolved] = useState(false); const [reconciled, setReconciled] = useState(false)
   const [sources, setSources] = useState<{ run: string; items: Source[] } | null>(null); const [latestResponse, setLatestResponse] = useState<{ run: string; content: string } | null>(null); const [latestEmailDeliveries, setLatestEmailDeliveries] = useState<{ run: string; items: EmailDelivery[] } | null>(null)
   const [now, setNow] = useState(() => Date.now()); const [retryAt, setRetryAt] = useState(() => readRetryUntil(retryScope))
@@ -129,6 +148,7 @@ export function ConversationDetail() {
       if (!current()) return
       const last = await getThread(request, threadId, controller.signal)
       if (!current()) return
+      setRefreshError(null)
       if (first.run_id !== last.run_id || first.status !== last.status) { setThread(last); setMessages(null); setApprovals(null); setHistoryError(new ReviewError('Execution changed while loading. Refresh to see current history.')); setSources(null); setLatestResponse(null); setLatestEmailDeliveries(null); return }
       setThread(last); setSources(old => old?.run === last.run_id ? old : null)
       setLatestResponse(old => old && last.run_id && normalizeId(old.run) === normalizeId(last.run_id) ? old : null)
@@ -136,7 +156,7 @@ export function ConversationDetail() {
       if (history.status === 'fulfilled') { setMessages(history.value); setHistoryError(null) } else { setMessages(null); setHistoryError(history.reason) }
       if (batch.status === 'fulfilled' && batch.value.run_id === last.run_id && batch.value.status === last.status) setApprovals(batch.value); else setApprovals(null)
       setReconciled(history.status === 'fulfilled' && batch.status === 'fulfilled' && batch.value.run_id === last.run_id && batch.value.status === last.status)
-    } catch (e) { if (current()) { setThread(null); setMessages(null); setApprovals(null); setError(e) } }
+    } catch (e) { if (current()) { setThread(null); setMessages(null); setApprovals(null); setRefreshError(e) } }
     finally { if (current()) setLoading(false) }
   }, [request, threadId, offset, validThreadId])
   useEffect(() => {
@@ -157,7 +177,7 @@ export function ConversationDetail() {
   const locked = busy || loading || unresolved || marker !== 'ready' || rateLimited
   const recoverLocked = busy || loading || marker === 'unavailable' || recoverMarker !== 'ready'
   function noteFailure(e: unknown) {
-    setError(e)
+    setMutationError(e)
     if (uncertain(e)) { setUnresolved(true); setReconciled(false) }
     if (e instanceof ApiError && e.problem.status === 429 && e.problem.retryAfter) {
       const next = writeRetryUntil(retryScope, e.problem.retryAfter)
@@ -167,7 +187,7 @@ export function ConversationDetail() {
   }
   async function runMutation(operation: 'invoke' | 'approve' | 'reject' | 'expire' | 'recover', runId: string | null, action: (sent: () => void) => Promise<void>) {
     if (lock.current || (operation === 'recover' ? recoverMarker !== 'ready' || marker === 'unavailable' : marker !== 'ready')) return
-    lock.current = true; setBusy(true); setError(null); setSources(null)
+    lock.current = true; setBusy(true); setMutationError(null); setSources(null)
     try { await guardMutation(userId, threadId, operation, runId, action) } catch (e) { if (alive.current) noteFailure(e) }
     finally { if (alive.current) { await refresh(); setBusy(false) } lock.current = false }
   }
@@ -192,7 +212,7 @@ export function ConversationDetail() {
     await runMutation(kind, thread.run_id, async sent => {
       const [latestThread, latest] = await Promise.all([getThread(request, thread.id), getApprovals(request, thread.id)])
       if (!alive.current) return
-      if (JSON.stringify(latest) !== JSON.stringify(approvals) || latestThread.run_id !== thread.run_id || latestThread.status !== thread.status || !coherentBatch(latestThread, latest)) { setApprovals(latest); throw new ReviewError('The proposal changed. Review it again before deciding.') }
+      if (JSON.stringify(latest) !== JSON.stringify(approvals) || latestThread.run_id !== thread.run_id || latestThread.status !== thread.status || !coherentBatch(latestThread, latest)) throw new ReviewError('The proposal changed. Review it again before deciding.')
       const currentTime = Date.now()
       if (kind === 'approve' && (!latest.actionable || !latest.approvals.every(a => validProposal(a) && !expiredProposal(a, currentTime)) || !invocationAllowed(identity.current, currentTime))) throw new ReviewError('Approval is no longer available.')
       if (kind === 'expire' && !latest.approvals.every(a => a.expired === true)) throw new ReviewError('The batch is not fully expired.')
@@ -214,25 +234,28 @@ export function ConversationDetail() {
     await runMutation('recover', thread.run_id, async sent => { sent(); await recover(request, thread.id, thread.run_id!) })
   }
   const latestInHistory = !!latestResponse && messages !== null && (messages.length < pageSize ? messages.some(m => m.role === 'assistant' && m.content === latestResponse.content) : messages.at(-1)?.role === 'assistant' && messages.at(-1)?.content === latestResponse.content)
-  return <><header className="ws-header"><div><p className="ws-label">EXECUTION / CONVERSATION</p><h1>Conversation</h1><Link to="/workspace/conversations">All conversations</Link></div><button onClick={() => void refresh()} disabled={busy || loading}>Refresh state</button></header>
-    {error != null && <ErrorNotice error={error} />}{marker === 'blocked' && <div className="ws-feedback" role="alert">An operation for this conversation is unresolved. Refresh the thread, approval details and history to review its state. An idle state does not confirm the operation outcome, so further mutations remain blocked.</div>}{marker === 'unavailable' && <div className="ws-feedback" role="alert">Operation protection is unavailable. Mutations are disabled.</div>}{unresolved && <div className="ws-feedback" role="alert"><p>The operation outcome is uncertain. An idle state alone does not prove it did not execute. Review the authoritative state and history before another action. The same operation cannot be resubmitted here while its outcome remains uncertain.</p><button disabled={!reconciled || busy} onClick={() => setUnresolved(false)}>I reviewed the refreshed state</button></div>}
-    {loading && !thread ? <p role="status">Loading conversation…</p> : !thread ? <p>Conversation unavailable.</p> : <div className="conversation-layout"><section className="ws-panel conversation-history"><div className="ws-panel-head"><h2>Messages</h2><span>State: {thread.status}</span></div>{historyError != null ? <ErrorNotice error={historyError} /> : messages === null ? <p role="status">Loading history…</p> : messages.length ? <ol className="conversation-messages">{messages.map((m, i) => <li key={i}><strong>{m.role === 'user' ? 'You' : 'Assistant'}</strong><p>{m.content}</p></li>)}</ol> : <p>No messages on this page.</p>}
-      {latestResponse && thread.run_id && normalizeId(latestResponse.run) === normalizeId(thread.run_id) && !latestInHistory && <section className="conversation-latest-response" aria-label="Latest assistant response"><h3>Latest response</h3><p>{latestResponse.content}</p></section>}
-      <div className="ws-actions"><button disabled={offset === 0 || loading || busy} onClick={() => setOffset(n => Math.max(0, n - pageSize))}>Previous messages</button><span>Offset {offset}</span><button disabled={!messages || messages.length < pageSize || offset + pageSize > 10000 || loading || busy} onClick={() => setOffset(n => n + pageSize)}>Next messages</button></div>
-      <form className="ws-form conversation-composer" onSubmit={send}><label htmlFor="conversation-message">Message</label><textarea id="conversation-message" value={draft} onChange={e => setDraft(e.target.value)} rows={4} maxLength={40000} /><p>Up to 20,000 characters. Responses are not streamed.</p><div><button className="ws-primary" disabled={locked || !canInvoke || thread.status !== 'idle' || !draft.trim() || Array.from(draft).length > 20000}>{busy ? 'Working…' : 'Send message'}</button></div></form>{!canInvoke && <p>Invocation permission is required to send messages or approve proposals. <Link to="/request-demo">Request demo access</Link> · <Link to="/account">Account and access</Link></p>}{rateLimited && <p role="status">Rate limit: wait {Math.ceil((effectiveRetryAt - now) / 1000)} seconds before trying again.</p>}</section>
-      <aside className="ws-panel conversation-evidence"><h2>Execution</h2><p>Conversation: {thread.id}</p>{thread.run_id && <p>Run: {thread.run_id}</p>}<p>Status: {thread.status}</p>{thread.execution_outcome && <p>Outcome: {thread.execution_outcome}</p>}{thread.status === 'running' && <p>Execution is in progress. Refresh to check its state.</p>}{thread.status === 'blocked' && <><p>Execution is blocked. Recovery does not establish whether earlier side effects occurred.</p>{thread.execution_error_code === 'interrupted_execution' ? <p>This interruption requires operator maintenance.</p> : thread.run_id && <button disabled={recoverLocked} onClick={() => void doRecover()}>Recover execution</button>}</>}
-      {thread.status === 'waiting_approval' && <section><h3>Human approval</h3>{!approvals ? <p>Approval details are unavailable. Refresh to review.</p> : <>{approvals.approvals.map(a => {
+  return <><header className="ws-header"><div><p className="ws-label">EXECUTION / CONVERSATION</p><h1>Execution Room</h1><Link to="/workspace/conversations">All conversations</Link></div><button onClick={() => void refresh()} disabled={busy || loading}>Refresh state</button></header>
+    {mutationError != null && <ErrorNotice error={mutationError} />}{refreshError != null && <ErrorNotice error={refreshError} />}{marker === 'blocked' && <div className="ws-feedback" role="alert">An operation for this conversation is unresolved. Refresh the thread, approval details and history to review its state. An idle state does not confirm the operation outcome, so further mutations remain blocked.</div>}{marker === 'unavailable' && <div className="ws-feedback" role="alert">Operation protection is unavailable. Mutations are disabled.</div>}{unresolved && <div className="ws-feedback" role="alert"><p>The operation outcome is uncertain. An idle state alone does not prove it did not execute. Review the authoritative state and history before another action. The same operation cannot be resubmitted here while its outcome remains uncertain.</p><button disabled={!reconciled || busy} onClick={() => setUnresolved(false)}>I reviewed the refreshed state</button></div>}
+    {loading && !thread ? <p role="status">Loading conversation…</p> : !thread ? <p>Conversation unavailable.</p> : <div className="conversation-layout"><ExecutionSnapshot thread={thread} loading={loading} />
+      {thread.status === 'waiting_approval' && <section className="conversation-authorization" aria-labelledby="conversation-authorization-title"><h2 id="conversation-authorization-title">Human authorization required</h2>{!approvals ? <p>{loading ? "Refreshing approval details…" : "Approval details are unavailable. Refresh to review."}</p> : <>{!coherent && <p>Approval details are incomplete or inconsistent. Refresh to review.</p>}{approvals.approvals.map(a => {
         const isEmail = a.tool_name === 'send_email' && a.delivery_mode !== null
         const real = a.delivery_mode === 'real'
         const hasValidEmail = isEmail && validProposal(a)
         const cardClass = isEmail ? `conversation-proposal conversation-proposal--${a.delivery_mode}` : 'conversation-proposal'
-        return <article className={cardClass} key={a.id}><h4>{a.tool_name}</h4>{isEmail && <div className="email-badges"><span className={`email-badge email-badge--${a.delivery_mode}`}>{modeLabel(a.delivery_mode!)}</span></div>}<p>Status: {a.status}</p><p>Expires: {new Date(a.expires_at).toLocaleString()}{expiredProposal(a, now) ? ' (expired)' : ''}</p>{hasValidEmail ? <><p className="email-delivery-note">{real ? 'Real email proposal: approval will attempt delivery to the single verified recipient through the email provider. Provider acceptance does not confirm inbox delivery.' : 'Simulated email proposal: no external email provider will be contacted.'}</p><dl><dt>Delivery mode</dt><dd>{modeLabel(a.delivery_mode!)}</dd><dt>To</dt><dd>{a.arguments.to}</dd><dt>Subject</dt><dd>{a.arguments.subject}</dd><dt>Body</dt><dd>{a.arguments.body}</dd></dl></> : <p>Proposal details are unsupported or incomplete; approval is disabled.</p>}{a.decided_at && <p>Decided: {new Date(a.decided_at).toLocaleString()}</p>}{a.execution_started_at && <p>Execution started: {new Date(a.execution_started_at).toLocaleString()}</p>}{a.executed_at && <p>Execution recorded: {new Date(a.executed_at).toLocaleString()}</p>}</article>
+        return <article className={cardClass} key={a.id}><h3>{a.tool_name}</h3>{isEmail && <div className="email-badges"><span className={`email-badge email-badge--${a.delivery_mode}`}>{modeLabel(a.delivery_mode!)}</span></div>}<p>Status: {a.status}</p><p>Expires: {new Date(a.expires_at).toLocaleString()}{expiredProposal(a, now) ? ' (expired)' : ''}</p>{hasValidEmail ? <><p className="email-delivery-note">{real ? 'Real email proposal: approval will attempt delivery to the single verified recipient through the email provider. Provider acceptance does not confirm inbox delivery.' : 'Simulated email proposal: no external email provider will be contacted.'}</p><dl><dt>Delivery mode</dt><dd>{modeLabel(a.delivery_mode!)}</dd><dt>To</dt><dd>{a.arguments.to}</dd><dt>Subject</dt><dd>{a.arguments.subject}</dd><dt>Body</dt><dd>{a.arguments.body}</dd></dl></> : <p>Proposal details are unsupported or incomplete; approval is disabled.</p>}{a.decided_at && <p>Decided: {new Date(a.decided_at).toLocaleString()}</p>}{a.execution_started_at && <p>Execution started: {new Date(a.execution_started_at).toLocaleString()}</p>}{a.executed_at && <p>Execution recorded: {new Date(a.executed_at).toLocaleString()}</p>}</article>
       })}<div className="ws-actions"><button className="ws-primary" disabled={locked || !canInvoke || !valid || !unexpired || !approvals.actionable} onClick={() => void decide('approve')}>Approve batch</button><button disabled={locked || !coherent} onClick={() => void decide('reject')}>Reject batch</button><button disabled={locked || !coherent || !allExpired} onClick={() => void decide('expire')}>Resolve expired batch</button></div></>}</section>}
-      {thread.status !== 'waiting_approval' && (() => {
+      <section className="ws-panel conversation-history"><div className="ws-panel-head"><h2>Messages</h2></div>{historyError != null ? <ErrorNotice error={historyError} /> : messages === null ? <p role="status">Loading history…</p> : messages.length ? <ol className="conversation-messages">{messages.map((m, i) => <li key={i}><strong>{m.role === 'user' ? 'You' : 'Assistant'}</strong><p>{m.content}</p></li>)}</ol> : <p>No messages on this page.</p>}
+      {latestResponse && thread.run_id && normalizeId(latestResponse.run) === normalizeId(thread.run_id) && !latestInHistory && <section className="conversation-latest-response" aria-label="Latest assistant response"><h3>Latest response</h3><p>{latestResponse.content}</p></section>}
+      <div className="ws-actions"><button disabled={offset === 0 || loading || busy} onClick={() => setOffset(n => Math.max(0, n - pageSize))}>Previous messages</button><span>Offset {offset}</span><button disabled={!messages || messages.length < pageSize || offset + pageSize > 10000 || loading || busy} onClick={() => setOffset(n => n + pageSize)}>Next messages</button></div>
+      <form className="ws-form conversation-composer" onSubmit={send}><label htmlFor="conversation-message">Message</label><textarea id="conversation-message" value={draft} onChange={e => setDraft(e.target.value)} rows={4} maxLength={40000} /><p>Up to 20,000 characters. Responses are not streamed.</p><div><button className="ws-primary" disabled={locked || !canInvoke || thread.status !== 'idle' || !draft.trim() || Array.from(draft).length > 20000}>{busy ? 'Working…' : 'Send message'}</button></div></form>{!canInvoke && <p>Invocation permission is required to send messages or approve proposals. <Link to="/request-demo">Request demo access</Link> · <Link to="/account">Account and access</Link></p>}{rateLimited && <p role="status">Rate limit: wait {Math.ceil((effectiveRetryAt - now) / 1000)} seconds before trying again.</p>}</section>
+      <aside className="ws-panel conversation-evidence"><h2>Execution evidence</h2>{thread.status === 'running' && <p>Execution is in progress. Refresh to check its state.</p>}{thread.status === 'blocked' && <><p>Execution is blocked. Recovery does not establish whether earlier side effects occurred.</p>{thread.execution_error_code === 'interrupted_execution' ? <p>This interruption requires operator maintenance.</p> : thread.run_id && <button disabled={recoverLocked} onClick={() => void doRecover()}>Recover execution</button>}</>}
+      {loading && thread.status !== 'waiting_approval' && <p role="status">Refreshing execution evidence…</p>}
+      {!loading && thread.status !== 'waiting_approval' && !approvals && <p role="status">Saved email outcomes are unavailable. Refresh to review.</p>}
+      {!loading && thread.status !== 'waiting_approval' && (() => {
         const persisted = approvals?.approvals.filter(a => a.tool_name === 'send_email' && a.delivery_mode !== null && a.delivery_outcome !== null) ?? []
         const immediate = !persisted.length && latestEmailDeliveries && thread.run_id && normalizeId(latestEmailDeliveries.run) === normalizeId(thread.run_id) ? latestEmailDeliveries.items : []
-        if (!persisted.length && !immediate.length) return null
-        return <section><h3>Email delivery results</h3>{persisted.length > 0 ? persisted.map(a => {
+        if (!persisted.length && !immediate.length) return approvals ? <p>No email delivery outcomes reported.</p> : null
+        return <section className="conversation-deliveries"><h3>Email delivery results</h3>{persisted.length > 0 ? persisted.map(a => {
           const outcome = outcomeMeta[a.delivery_outcome!]
           const hasArgs = a.delivery_mode !== null && validEmailArguments(a.delivery_mode, a.arguments)
           return <article className={`conversation-proposal conversation-proposal--${a.delivery_mode}`} key={a.id}><h4>{a.tool_name}</h4><div className="email-badges"><span className={`email-badge email-badge--${a.delivery_mode}`}>{modeLabel(a.delivery_mode!)}</span><span className={outcome.className}>{outcome.label}</span></div><p className="email-delivery-note">{outcome.detail}</p><dl><dt>Delivery mode</dt><dd>{modeLabel(a.delivery_mode!)}</dd><dt>Delivery outcome</dt><dd>{outcome.label}</dd>{hasArgs && <><dt>To</dt><dd>{a.arguments.to}</dd><dt>Subject</dt><dd>{a.arguments.subject}</dd><dt>Body</dt><dd>{a.arguments.body}</dd></>}</dl>{a.decided_at && <p>Decided: {new Date(a.decided_at).toLocaleString()}</p>}{a.executed_at && <p>Execution recorded: {new Date(a.executed_at).toLocaleString()}</p>}</article>
@@ -241,5 +264,5 @@ export function ConversationDetail() {
           return <article className={`conversation-proposal conversation-proposal--${d.delivery_mode}`} key={d.approval_id}><h4>send_email</h4><div className="email-badges"><span className={`email-badge email-badge--${d.delivery_mode}`}>{modeLabel(d.delivery_mode)}</span><span className={outcome.className}>{outcome.label}</span></div><p className="email-delivery-note">{outcome.detail}</p><dl><dt>Delivery mode</dt><dd>{modeLabel(d.delivery_mode)}</dd><dt>Delivery outcome</dt><dd>{outcome.label}</dd></dl></article>
         })}</section>
       })()}
-      {sources && sources.run === thread.run_id && sources.items.length > 0 && <section><h3>Sources for this run</h3><ul>{sources.items.map(s => <li key={s.reference}>{s.reference} {s.filename} · {s.page_number !== null ? `Page ${s.page_number} · ` : ''}Chunk {s.chunk_index}</li>)}</ul></section>}</aside></div>}</>
+      {sources && sources.run === thread.run_id && sources.items.length > 0 && <section className="conversation-sources"><h3>Sources for this run</h3><ul>{sources.items.map(s => <li key={s.reference}>{s.reference} {s.filename} · {s.page_number !== null ? `Page ${s.page_number} · ` : ''}Chunk {s.chunk_index}</li>)}</ul></section>}</aside></div>}</>
 }

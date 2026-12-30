@@ -1,0 +1,12 @@
+.workspace-account {
+  background: radial-gradient(ellipse at 75% 0%, var(--color-surface-subtle), var(--color-bg) 42rem);
+}
+
+.workspace-account .industrial-nav__inner { flex-wrap: wrap; padding-block: .75rem; }
+.workspace-account .public-nav-links { flex-wrap: wrap; }
+.workspace-account .public-account { overflow-wrap: anywhere; }
+.workspace-account .public-account-head { padding-bottom: 1.25rem; border-bottom: 1px solid var(--color-border); }
+.workspace-account .public-account-head h1 { margin-block: .5rem; }
+.workspace-account :is(.public-account-card, .public-feedback, .public-submit) { border-radius: .55rem; }
+.workspace-account .public-account-card { background: var(--color-surface-subtle); }
+.workspace-account .public-account-card h2 { margin-bottom: .75rem; }
