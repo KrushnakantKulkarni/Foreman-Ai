@@ -23,6 +23,7 @@ from b010_session_diagnostics import validate_record, self_check as diagnostic_s
 
 BRANCH = "refs/heads/qualification/b010-linux"
 REPOSITORY = "KrushnakantKulkarni/Foreman-Ai"
+CI_BRANCHES = frozenset(("main", "testing"))
 LOCK_SHA256 = "91782689d66d6163d5deb0ac207c891198d671624f3ec172aab1b8ba066d4ddc"
 GIB = 1024 ** 3
 MOUNTS = ("app", "tests", "alembic", "scripts", "pyproject.toml", "uv.lock", "alembic.ini")
@@ -38,6 +39,7 @@ PREPARATION_STEPS = frozenset((
     "Check PostgreSQL readiness", "Measure PostgreSQL volume capacity", "Prepare vector extension",
     "Inspect PostgreSQL container", "Inspect Redis container", "Inspect test runner container",
     "Read PostgreSQL identity", "Read Redis identity", "Verify locked environment and service configuration",
+    "Verify separate-database migration smoke",
     "Bootstrap offline checkpoints", "Verify checkpoint readiness and closed connections",
     "Measure PostgreSQL files", "Measure WAL files",
 ))
@@ -150,6 +152,93 @@ async def check():
     print(json.dumps({'preparation_connections_closed': True, 'preparation_other_sessions': 0}))
 asyncio.run(check())
 '''
+
+
+MIGRATION_SMOKE = r'''
+import contextlib, io, json, os
+import psycopg
+from sqlalchemy.engine import make_url
+from alembic import command
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+
+test_url = make_url(os.environ['DATABASE_URL'])
+assert test_url.drivername == 'postgresql+psycopg' and test_url.host == '127.0.0.1'
+assert test_url.port == 5432 and test_url.database == 'foreman_test' and not test_url.query
+migration_url = test_url.set(database='foreman_migration_smoke')
+def dsn(url):
+    return url.set(drivername='postgresql').render_as_string(hide_password=False)
+def identity(connection, database):
+    row = connection.execute("SELECT current_database(),current_user,current_schema(),(SELECT system_identifier::text FROM pg_control_system()),(SELECT oid FROM pg_database WHERE datname=current_database())").fetchone()
+    assert row[:4] == (database, 'b010_qual', 'public', PGID)
+    return row[4]
+def pristine(connection):
+    assert connection.execute("SELECT to_regclass('public.alembic_version'),to_regprocedure('public.foreman_guard_email_reservation()')").fetchone() == (None, None)
+
+with psycopg.connect(dsn(test_url), autocommit=True) as connection:
+    test_oid = identity(connection, 'foreman_test')
+    pristine(connection)
+    assert not connection.execute("SELECT 1 FROM pg_database WHERE datname='foreman_migration_smoke'").fetchone()
+    connection.execute('CREATE DATABASE foreman_migration_smoke')
+assert connection.closed
+with psycopg.connect(dsn(migration_url)) as connection:
+    assert identity(connection, 'foreman_migration_smoke') != test_oid
+    connection.execute('CREATE EXTENSION vector')
+assert connection.closed
+
+original = os.environ['DATABASE_URL']
+try:
+    os.environ['DATABASE_URL'] = migration_url.render_as_string(hide_password=False)
+    config = Config('alembic.ini')
+    heads = set(ScriptDirectory.from_config(config).get_heads())
+    assert heads
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        command.upgrade(config, 'head')
+finally:
+    os.environ['DATABASE_URL'] = original
+with psycopg.connect(dsn(migration_url)) as connection:
+    assert identity(connection, 'foreman_migration_smoke') != test_oid
+    assert {row[0] for row in connection.execute('SELECT version_num FROM public.alembic_version')} == heads
+    assert connection.execute("SELECT to_regprocedure('public.foreman_guard_email_reservation()') IS NOT NULL").fetchone() == (True,)
+assert connection.closed
+with psycopg.connect(dsn(test_url)) as connection:
+    assert identity(connection, 'foreman_test') == test_oid
+    pristine(connection)
+    assert not connection.execute("SELECT 1 FROM pg_stat_activity WHERE datname IN ('foreman_test','foreman_migration_smoke') AND pid<>pg_backend_pid()").fetchone()
+assert connection.closed
+print(json.dumps({'migration_smoke': {'passed': True, 'database_identity_verified': True,
+    'separate_from_pytest': True, 'pytest_database_pristine': True,
+    'connections_closed': True, 'head_count': len(heads)}}))
+'''
+
+
+def approved_context(environment, event):
+    """Validate GitHub's actual push/PR context without replacing its ref or SHA."""
+    try:
+        if (environment.get('GITHUB_ACTIONS') != 'true'
+                or environment.get('RUNNER_ENVIRONMENT') != 'github-hosted'
+                or environment.get('GITHUB_REPOSITORY') != REPOSITORY
+                or not re.fullmatch(r'[0-9a-f]{40}', environment.get('GITHUB_SHA', ''))
+                or event['repository']['full_name'] != REPOSITORY):
+            return False
+        ref = environment.get('GITHUB_REF')
+        if environment.get('GITHUB_EVENT_NAME') == 'push':
+            return (ref in {BRANCH, *(f'refs/heads/{name}' for name in CI_BRANCHES)}
+                    and event['ref'] == ref and event['after'] == environment['GITHUB_SHA']
+                    and event['deleted'] is False)
+        if environment.get('GITHUB_EVENT_NAME') == 'pull_request':
+            pull = event['pull_request']
+            number = event['number']
+            return (event['action'] in {'opened', 'synchronize', 'reopened'}
+                    and type(number) is int and number > 0 and pull['number'] == number
+                    and pull['state'] == 'open' and ref == f'refs/pull/{number}/merge'
+                    and pull['base']['repo']['full_name'] == REPOSITORY
+                    and pull['base']['ref'] in CI_BRANCHES
+                    and environment.get('GITHUB_BASE_REF') == pull['base']['ref']
+                    and environment.get('GITHUB_HEAD_REF') == pull['head']['ref'])
+    except (KeyError, TypeError, AttributeError):
+        pass
+    return False
 
 
 class Refused(Exception):
@@ -396,6 +485,8 @@ class Qualification:
         redisid = re.search(r"^run_id:([^\r\n]+)", info, re.M)[1]
         result = self.python("PGID=" + repr(pgid) + "\nREDISID=" + repr(redisid) + "\n" + VERIFY, step="Verify locked environment and service configuration")
         self.summary["environment"] = json.loads(result)
+        self.summary.update(json.loads(self.python("PGID=" + repr(pgid) + "\n" + MIGRATION_SMOKE,
+                                                  step="Verify separate-database migration smoke")))
         self.docker("exec", self.runner, "python", "-B", "scripts/recover-interrupted.py",
             "--host", "127.0.0.1", "--port", "5432", "--database", "foreman_test", "--apply",
             "--workers-stopped", "--resources-stopped", "--maintenance-stopped", "checkpoint-bootstrap", step="Bootstrap offline checkpoints")
@@ -568,6 +659,25 @@ class Qualification:
 
 def self_check():
     diagnostic_self_check()
+    environment = dict(GITHUB_ACTIONS='true', RUNNER_ENVIRONMENT='github-hosted',
+        GITHUB_REPOSITORY=REPOSITORY, GITHUB_SHA='a' * 40, GITHUB_EVENT_NAME='push')
+    for ref in (BRANCH, 'refs/heads/main', 'refs/heads/testing'):
+        push = dict(repository={'full_name': REPOSITORY}, ref=ref, after='a' * 40, deleted=False)
+        assert approved_context(dict(environment, GITHUB_REF=ref), push)
+        assert not approved_context(dict(environment, GITHUB_REF='refs/heads/other'), push)
+        assert not approved_context(dict(environment, GITHUB_REF=ref), dict(push, after='b' * 40))
+        assert not approved_context(dict(environment, GITHUB_REF=ref), dict(push, deleted=True))
+    pull = dict(repository={'full_name': REPOSITORY}, action='synchronize', number=7,
+        pull_request={'number': 7, 'state': 'open', 'base': {'ref': 'main', 'repo': {'full_name': REPOSITORY}},
+                      'head': {'ref': 'untrusted-contribution', 'repo': {'full_name': 'contributor/fork'}}})
+    environment.update(GITHUB_EVENT_NAME='pull_request', GITHUB_REF='refs/pull/7/merge',
+                       GITHUB_BASE_REF='main', GITHUB_HEAD_REF='untrusted-contribution')
+    assert approved_context(environment, pull)
+    for key, value in (('GITHUB_EVENT_NAME', 'pull_request_target'), ('GITHUB_REF', 'refs/heads/main'),
+                       ('GITHUB_REPOSITORY', 'other/repo'), ('GITHUB_BASE_REF', 'other'),
+                       ('GITHUB_SHA', 'invalid'), ('RUNNER_ENVIRONMENT', 'self-hosted')):
+        assert not approved_context(dict(environment, **{key: value}), pull)
+    assert not approved_context(environment, {})
     assert command_error_category("PRIVATE: database system is shutting down") == "database_starting_or_stopping"
     assert command_error_category("PRIVATE: No space left on device") == "storage_exhausted"
     assert command_error_category("PRIVATE: AssertionError") == "verification_failed"
@@ -581,6 +691,7 @@ def self_check():
     ast.parse("PHASE='full'\n" + PROGRESS)
     ast.parse("PGID='synthetic'\nREDISID='synthetic'\n" + VERIFY)
     ast.parse(READINESS)
+    ast.parse("PGID='synthetic'\n" + MIGRATION_SMOKE)
     raw = '<testsuite><properties><property value="PRIVATE"/></properties><testcase name="PRIVATE" classname="PRIVATE" time="1"><failure message="PRIVATE">PRIVATE</failure><system-out>PRIVATE</system-out></testcase><testcase time="0"/></testsuite>'
     safe, counts, coverage = sanitized_junit(raw)
     assert "PRIVATE" not in safe and "system-out" not in safe and "properties" not in safe
@@ -603,12 +714,12 @@ def main():
     if sys.argv[1:] == ["--self-check"]:
         self_check()
         return 0
-    if (sys.argv[1:] or sys.platform != "linux" or os.environ.get("GITHUB_ACTIONS") != "true"
-            or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
-            or os.environ.get("GITHUB_REPOSITORY") != REPOSITORY
-            or os.environ.get("GITHUB_REF") != BRANCH
-            or not re.fullmatch(r"[0-9a-f]{40}", os.environ.get("GITHUB_SHA", ""))):
-        print("B010 refused: requires the approved hosted branch")
+    try:
+        event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+    except (KeyError, OSError, ValueError):
+        event = None
+    if sys.argv[1:] or sys.platform != "linux" or not approved_context(os.environ, event):
+        print("B010 refused: requires an approved hosted push or pull request context")
         return 2
     try:
         qualification = Qualification()

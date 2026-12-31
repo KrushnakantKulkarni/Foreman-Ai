@@ -6,51 +6,38 @@ on:
   pull_request:
     branches: [main, testing]
 
+permissions:
+  contents: read
+
 jobs:
   test:
-    runs-on: ubuntu-latest
-
-    env:
-      DATABASE_URL: postgresql+psycopg://foreman:foreman_password@localhost:5432/foreman_test
-      TEST_DATABASE_URL: postgresql+psycopg://foreman:foreman_password@localhost:5432/foreman_test
-      SECRET_KEY: ci-only-dummy-secret-key-not-for-production
-      LOG_LEVEL: INFO
-
-    services:
-      postgres:
-        image: pgvector/pgvector:pg16
-        env:
-          POSTGRES_USER: foreman
-          POSTGRES_PASSWORD: foreman_password
-          POSTGRES_DB: foreman_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          python-version: '3.12'
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+          submodules: false
+          lfs: false
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v3
+      - name: Verify locked environment, migrations and full regression
+        timeout-minutes: 40
+        run: python3 -B scripts/qualify-b010-linux.py
 
-      - name: Install dependencies
-        run: uv sync --frozen
-
-      - name: Enable pgvector
-        run: docker exec ${{ job.services.postgres.id }} psql -U foreman -d foreman_test -c "CREATE EXTENSION IF NOT EXISTS vector;"
-
-      - name: Run Alembic Migrations
-        run: uv run alembic upgrade head
-
-      - name: Run Pytest
-        run: uv run pytest tests/ -v
+      - name: Retain sanitized CI evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: standard-linux-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: error
+          include-hidden-files: false
+          path: |
+            ${{ runner.temp }}/b010-public/summary.json
+            ${{ runner.temp }}/b010-public/resources.jsonl
+            ${{ runner.temp }}/b010-public/diagnostics.jsonl
+            ${{ runner.temp }}/b010-public/junit.xml
