@@ -98,6 +98,8 @@ with psycopg.connect(os.environ['DATABASE_URL'].replace('postgresql+psycopg://',
     assert row[:3] == ('foreman_test', 'b010_qual', 'public') and row[3] == PGID and row[4]
     for setting in ('fsync', 'synchronous_commit', 'full_page_writes'):
         assert conn.execute('SHOW ' + setting).fetchone()[0] == 'on'
+    autovacuum = conn.execute('SHOW autovacuum').fetchone()[0]
+    assert autovacuum == 'off'
     assert not conn.execute("SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid()").fetchone()
 assert conn.closed
 async def check():
@@ -115,7 +117,7 @@ for name, module in list(sys.modules.items()):
     file = getattr(module, '__file__', None)
     if (name == 'app' or name.startswith('app.')) and file:
         assert pathlib.Path(file).resolve().is_relative_to('/work/app')
-print(json.dumps({'python': sys.version.split()[0], 'distributions': versions, 'identities_verified': True, 'database_probe_closed': conn.closed}))
+print(json.dumps({'python': sys.version.split()[0], 'distributions': versions, 'identities_verified': True, 'database_probe_closed': conn.closed, 'disposable_postgres_autovacuum': autovacuum}))
 '''
 
 READINESS = r'''
@@ -277,7 +279,7 @@ class Qualification:
             "--mount", f"type=volume,source={self.volume},target=/var/lib/postgresql/data",
             "-e", "POSTGRES_USER=b010_qual", "-e", "POSTGRES_PASSWORD=b010-disposable-only",
             "-e", "POSTGRES_DB=foreman_test", "--pull=never", IMAGES[1],
-            "postgres", "-c", "listen_addresses=127.0.0.1"])
+            "postgres", "-c", "listen_addresses=127.0.0.1", "-c", "autovacuum=off"])
         for attempt in range(30):
             if self.docker("exec", self.pg, "pg_isready", "-U", "b010_qual", "-d", "foreman_test", check=False)[0] == 0:
                 break
