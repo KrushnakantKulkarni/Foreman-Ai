@@ -27,6 +27,20 @@ LOCK_SHA256 = "91782689d66d6163d5deb0ac207c891198d671624f3ec172aab1b8ba066d4ddc"
 GIB = 1024 ** 3
 MOUNTS = ("app", "tests", "alembic", "scripts", "pyproject.toml", "uv.lock", "alembic.ini")
 IMAGES = ("python:3.12-slim", "pgvector/pgvector:pg16", "redis:7.4-alpine")
+PREPARATION_STEPS = frozenset((
+    "Read Docker storage root", "Measure Docker filesystem capacity", "Read Docker memory capacity",
+    "Verify source commit", "Pull Python image", "Pull PostgreSQL image", "Pull Redis image",
+    "Build locked Python environment", "Inspect Python image", "Inspect PostgreSQL image",
+    "Inspect Redis image", "Inspect locked Python image", "Check qualification volume name",
+    "Create qualification volume", "Check PostgreSQL container name", "Create PostgreSQL container",
+    "Start PostgreSQL container", "Check Redis container name", "Create Redis container", "Start Redis container",
+    "Check test runner container name", "Create test runner container", "Start test runner container",
+    "Check PostgreSQL readiness", "Measure PostgreSQL volume capacity", "Prepare vector extension",
+    "Inspect PostgreSQL container", "Inspect Redis container", "Inspect test runner container",
+    "Read PostgreSQL identity", "Read Redis identity", "Verify locked environment and service configuration",
+    "Bootstrap offline checkpoints", "Verify checkpoint readiness and closed connections",
+    "Measure PostgreSQL files", "Measure WAL files",
+))
 
 # This supervisor records the actual pytest exit even when the monitor interrupts.
 SUPERVISOR = r'''
@@ -142,6 +156,22 @@ class Refused(Exception):
     pass
 
 
+def command_error_category(output):
+    output = output.lower()
+    for category, markers in (
+        ("storage_exhausted", ("no space left on device", "disk quota exceeded")),
+        ("memory_exhausted", ("out of memory", "cannot allocate memory")),
+        ("database_starting_or_stopping", ("database system is starting up", "database system is shutting down")),
+        ("database_connection_refused", ("connection refused", "no such file or directory\n\tis the server running")),
+        ("extension_unavailable", ('extension "vector" is not available',)),
+        ("verification_failed", ("assertionerror",)),
+        ("container_not_running", ("is not running",)),
+    ):
+        if any(marker in output for marker in markers):
+            return category
+    return "command_nonzero"
+
+
 def sanitized_junit(raw):
     """Rebuild XML; never pass through text, attributes, names or properties."""
     root = ET.fromstring(raw)
@@ -205,7 +235,31 @@ class Qualification:
     def save(self):
         (self.public / "summary.json").write_text(json.dumps(self.summary, indent=2) + "\n")
 
-    def run(self, args, *, input=None, timeout=60, check=True):
+    def command_failure(self, step, exit_code, started, category):
+        resources = {key: self.summary[key] for key in (
+            "startup_available_bytes", "startup_docker_free_bytes", "volume_free_bytes") if key in self.summary}
+        try:
+            resources["runner_filesystem_free_bytes"] = shutil.disk_usage(self.private).free
+            available = re.search(r"^MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text(), re.M)
+            if available:
+                resources["host_available_bytes"] = int(available[1]) * 1024
+        except OSError:
+            pass
+        failure = {"step": step, "exit_code": exit_code,
+                   "seconds": round(time.monotonic() - started, 3), "category": category,
+                   "resources": resources}
+        if "command_failure" not in self.summary:
+            self.summary["command_failure"] = failure
+        self.save()
+        print("B010 command failure: " + json.dumps(failure), flush=True)
+
+    def run(self, args, *, input=None, timeout=60, check=True, step=None):
+        preparation = self.summary["phase"] == "preflight" and not getattr(self, "_closing", False)
+        if preparation and step not in PREPARATION_STEPS:
+            raise Refused("unlabelled_preparation_command")
+        if preparation:
+            print("B010 preparation: " + step, flush=True)
+        started = time.monotonic()
         self.serial += 1
         output = self.private / f"command-{self.serial}.log"
         with output.open("wb") as stream:
@@ -213,50 +267,58 @@ class Qualification:
                 result = subprocess.run(args, input=input.encode() if input is not None else None,
                                         stdout=stream, stderr=subprocess.STDOUT, timeout=timeout)
             except subprocess.TimeoutExpired:
+                if preparation:
+                    self.command_failure(step, None, started, "command_timeout")
                 raise Refused("command_timeout") from None
+            except OSError:
+                if preparation:
+                    self.command_failure(step, None, started, "command_launch_failed")
+                raise Refused("command_launch_failed") from None
         if check and result.returncode:
+            if preparation:
+                self.command_failure(step, result.returncode, started, command_error_category(output.read_text(errors="replace")))
             raise Refused("command_failed")
         return result.returncode, output.read_text(errors="replace")
 
     def docker(self, *args, **kwargs):
         return self.run(["docker", *args], **kwargs)
 
-    def inspect(self, name):
-        return json.loads(self.docker("inspect", name)[1])[0]
+    def inspect(self, name, *, step=None):
+        return json.loads(self.docker("inspect", name, step=step)[1])[0]
 
-    def python(self, code):
-        return self.docker("exec", "-i", self.runner, "python", "-B", "-", input=code)[1]
+    def python(self, code, *, step=None):
+        return self.docker("exec", "-i", self.runner, "python", "-B", "-", input=code, step=step)[1]
 
     def capacity(self, minimum_memory=4 * GIB, minimum_disk=10 * GIB):
         memory = int(re.search(r"^MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text(), re.M)[1]) * 1024
-        root = self.docker("info", "--format", "{{.DockerRootDir}}")[1].strip()
-        free = int(self.run(["sudo", "-n", "df", "-B1", "--output=avail", root])[1].splitlines()[-1])
+        root = self.docker("info", "--format", "{{.DockerRootDir}}", step="Read Docker storage root")[1].strip()
+        free = int(self.run(["sudo", "-n", "df", "-B1", "--output=avail", root], step="Measure Docker filesystem capacity")[1].splitlines()[-1])
         if memory < minimum_memory or free < minimum_disk:
             raise Refused("insufficient_host_capacity")
         return memory, free
 
-    def create(self, name, args):
-        if self.docker("container", "inspect", name, check=False)[0] == 0:
+    def create(self, name, args, role):
+        if self.docker("container", "inspect", name, check=False, step="Check " + role + " container name")[0] == 0:
             raise Refused("container_name_in_use")
-        self.docker("create", "--name", name, "--label", "foreman.qualification=" + self.prefix, *args)
+        self.docker("create", "--name", name, "--label", "foreman.qualification=" + self.prefix, *args, step="Create " + role + " container")
         self.owned.append(name)
-        self.docker("start", name)
+        self.docker("start", name, step="Start " + role + " container")
 
     def prepare(self):
         memory, disk = self.capacity()
         self.summary["initial_available_bytes"] = memory
         self.summary["initial_docker_free_bytes"] = disk
-        docker_memory = int(self.docker("info", "--format", "{{.MemTotal}}")[1])
+        docker_memory = int(self.docker("info", "--format", "{{.MemTotal}}", step="Read Docker memory capacity")[1])
         if docker_memory < 3 * GIB:
             raise Refused("insufficient_docker_capacity")
         self.summary["docker_memory_bytes"] = docker_memory
         if hashlib.sha256((self.root / "uv.lock").read_bytes()).hexdigest() != LOCK_SHA256:
             raise Refused("lock_mismatch")
-        head = self.run(["git", "rev-parse", "HEAD"])[1].strip()
+        head = self.run(["git", "rev-parse", "HEAD"], step="Verify source commit")[1].strip()
         if head != self.summary["source_commit"]:
             raise Refused("source_commit_mismatch")
-        for image in IMAGES:
-            self.docker("pull", image, timeout=240)
+        for image, step in zip(IMAGES, ("Pull Python image", "Pull PostgreSQL image", "Pull Redis image")):
+            self.docker("pull", image, timeout=240, step=step)
         context = self.private / "build"
         context.mkdir()
         for name in ("pyproject.toml", "uv.lock"):
@@ -267,33 +329,34 @@ class Qualification:
             "RUN uv sync --locked --group dev --python 3.12 --no-python-downloads\n"
             'ENV PATH="/opt/qualification/.venv/bin:${PATH}"\n'
             "ENV PYTHONDONTWRITEBYTECODE=1\nWORKDIR /work\n")
-        self.docker("build", "--tag", self.image, str(context), timeout=600)
-        self.summary["images"] = {name: self.inspect(name)["Id"] for name in (*IMAGES, self.image)}
+        self.docker("build", "--tag", self.image, str(context), timeout=600, step="Build locked Python environment")
+        self.summary["images"] = {name: self.inspect(name, step=step)["Id"] for name, step in zip(
+            (*IMAGES, self.image), ("Inspect Python image", "Inspect PostgreSQL image", "Inspect Redis image", "Inspect locked Python image"))}
         memory, disk = self.capacity()
         self.summary["startup_available_bytes"] = memory
         self.summary["startup_docker_free_bytes"] = disk
-        if self.docker("volume", "inspect", self.volume, check=False)[0] == 0:
+        if self.docker("volume", "inspect", self.volume, check=False, step="Check qualification volume name")[0] == 0:
             raise Refused("volume_name_in_use")
-        self.docker("volume", "create", "--label", "foreman.qualification=" + self.prefix, self.volume)
+        self.docker("volume", "create", "--label", "foreman.qualification=" + self.prefix, self.volume, step="Create qualification volume")
         self.create(self.pg, ["--network", "none", "--memory", "512m", "--cpus", "1",
             "--mount", f"type=volume,source={self.volume},target=/var/lib/postgresql/data",
             "-e", "POSTGRES_USER=b010_qual", "-e", "POSTGRES_PASSWORD=b010-disposable-only",
             "-e", "POSTGRES_DB=foreman_test", "--pull=never", IMAGES[1],
-            "postgres", "-c", "listen_addresses=127.0.0.1", "-c", "autovacuum=off"])
+            "postgres", "-c", "listen_addresses=127.0.0.1", "-c", "autovacuum=off"], "PostgreSQL")
         for attempt in range(30):
-            if self.docker("exec", self.pg, "pg_isready", "-U", "b010_qual", "-d", "foreman_test", check=False)[0] == 0:
+            if self.docker("exec", self.pg, "pg_isready", "-U", "b010_qual", "-d", "foreman_test", check=False, step="Check PostgreSQL readiness")[0] == 0:
                 break
             time.sleep(1)
         else:
             raise Refused("postgres_not_ready")
-        volume_free = int(self.docker("exec", self.pg, "df", "-Pk", "/var/lib/postgresql/data")[1].splitlines()[-1].split()[3]) * 1024
+        volume_free = int(self.docker("exec", self.pg, "df", "-Pk", "/var/lib/postgresql/data", step="Measure PostgreSQL volume capacity")[1].splitlines()[-1].split()[3]) * 1024
         if volume_free < 10 * GIB:
             raise Refused("insufficient_volume_capacity")
         self.summary["volume_free_bytes"] = volume_free
-        self.sql("CREATE EXTENSION vector;")
+        self.sql("CREATE EXTENSION vector;", step="Prepare vector extension")
         self.create(self.redis, ["--network", "container:" + self.pg, "--memory", "128m", "--cpus", "0.5",
             "--tmpfs", "/data:rw,size=33554432", "--pull=never", IMAGES[2],
-            "redis-server", "--bind", "127.0.0.1", "--port", "6379", "--appendonly", "no"])
+            "redis-server", "--bind", "127.0.0.1", "--port", "6379", "--appendonly", "no"], "Redis")
         args = ["--network", "container:" + self.pg, "--memory", "2g", "--cpus", "2"]
         fingerprint = hashlib.sha256()
         for name in MOUNTS:
@@ -313,28 +376,30 @@ class Qualification:
         environment["TEST_DATABASE_URL"] = environment["DATABASE_URL"]
         for key, value in environment.items():
             args += ["-e", key + "=" + value]
-        self.create(self.runner, [*args, "--pull=never", self.image, "sleep", "infinity"])
-        pg = self.inspect(self.pg)
+        self.create(self.runner, [*args, "--pull=never", self.image, "sleep", "infinity"], "test runner")
+        pg = self.inspect(self.pg, step="Inspect PostgreSQL container")
+        assert pg["Config"]["Cmd"] == ["postgres", "-c", "listen_addresses=127.0.0.1", "-c", "autovacuum=off"]
+        self.summary["disposable_postgres_startup_verified"] = True
         assert pg["HostConfig"]["NetworkMode"] == "none" and not pg["HostConfig"]["PortBindings"]
         assert len(pg["Mounts"]) == 1 and pg["Mounts"][0]["Name"] == self.volume
         assert not pg["HostConfig"].get("Tmpfs")
-        for name in (self.redis, self.runner):
-            data = self.inspect(name)
+        for name, step in ((self.redis, "Inspect Redis container"), (self.runner, "Inspect test runner container")):
+            data = self.inspect(name, step=step)
             assert data["HostConfig"]["NetworkMode"] == "container:" + pg["Id"]
             assert not data["HostConfig"]["PortBindings"]
-        mounts = self.inspect(self.runner)["Mounts"]
+        mounts = self.inspect(self.runner, step="Inspect test runner container")["Mounts"]
         assert len(mounts) == len(MOUNTS)
         assert {m["Destination"] for m in mounts} == {"/work/" + name for name in MOUNTS}
         assert all(m["Type"] == "bind" and not m["RW"] for m in mounts)
-        pgid = self.sql("SELECT system_identifier FROM pg_control_system();").strip()
-        info = self.docker("exec", self.redis, "redis-cli", "INFO", "server")[1]
+        pgid = self.sql("SELECT system_identifier FROM pg_control_system();", step="Read PostgreSQL identity").strip()
+        info = self.docker("exec", self.redis, "redis-cli", "INFO", "server", step="Read Redis identity")[1]
         redisid = re.search(r"^run_id:([^\r\n]+)", info, re.M)[1]
-        result = self.python("PGID=" + repr(pgid) + "\nREDISID=" + repr(redisid) + "\n" + VERIFY)
+        result = self.python("PGID=" + repr(pgid) + "\nREDISID=" + repr(redisid) + "\n" + VERIFY, step="Verify locked environment and service configuration")
         self.summary["environment"] = json.loads(result)
         self.docker("exec", self.runner, "python", "-B", "scripts/recover-interrupted.py",
             "--host", "127.0.0.1", "--port", "5432", "--database", "foreman_test", "--apply",
-            "--workers-stopped", "--resources-stopped", "--maintenance-stopped", "checkpoint-bootstrap")
-        self.summary.update(json.loads(self.python(READINESS)))
+            "--workers-stopped", "--resources-stopped", "--maintenance-stopped", "checkpoint-bootstrap", step="Bootstrap offline checkpoints")
+        self.summary.update(json.loads(self.python(READINESS, step="Verify checkpoint readiness and closed connections")))
         self.summary.update(self.filesystem_usage())
         self.save()
 
@@ -342,12 +407,12 @@ class Qualification:
         self.python("import os, signal\nfrom pathlib import Path\np=Path('/tmp/" + phase + ".pid')\nos.kill(int(p.read_text()), signal.SIGINT)")
         proc.wait(timeout=45)
 
-    def sql(self, query):
+    def sql(self, query, *, step=None):
         if self._pytest_running:
             self.summary["helper_sql_during_pytest_attempts"] += 1
             raise Refused("helper_database_access_during_pytest")
         return self.docker("exec", "-e", "PGAPPNAME=b010_qualification_helper", self.pg, "psql", "-U", "b010_qual", "-d", "foreman_test",
-                           "-At", "-v", "ON_ERROR_STOP=1", "-c", query)[1]
+                           "-At", "-v", "ON_ERROR_STOP=1", "-c", query, step=step)[1]
 
     def filesystem_usage(self):
         # File sizes are observational, not a transactionally consistent database size.
@@ -355,7 +420,7 @@ class Qualification:
         for name, path in (("cluster_file_bytes", "/var/lib/postgresql/data"),
                            ("wal_directory_bytes", "/var/lib/postgresql/data/pg_wal")):
             output = self.docker("exec", self.pg, "find", path, "-ignore_readdir_race",
-                                 "-type", "f", "-printf", "%s\\n")[1]
+                                 "-type", "f", "-printf", "%s\\n", step="Measure WAL files" if name == "wal_directory_bytes" else "Measure PostgreSQL files")[1]
             sizes = [int(line) for line in output.splitlines()]
             if any(size < 0 for size in sizes):
                 raise Refused("invalid_filesystem_measurement")
@@ -484,6 +549,7 @@ class Qualification:
         self.summary["status"] = "passed"
 
     def close(self):
+        self._closing = True
         ok = True
         for name in reversed(self.owned):
             try:
@@ -502,6 +568,15 @@ class Qualification:
 
 def self_check():
     diagnostic_self_check()
+    assert command_error_category("PRIVATE: database system is shutting down") == "database_starting_or_stopping"
+    assert command_error_category("PRIVATE: No space left on device") == "storage_exhausted"
+    assert command_error_category("PRIVATE: AssertionError") == "verification_failed"
+    assert command_error_category("PRIVATE: unrecognized failure") == "command_nonzero"
+    tree = ast.parse(Path(__file__).read_text())
+    prepare = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "prepare")
+    for call in (node for node in ast.walk(prepare) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+        if call.func.attr in ("run", "docker", "inspect", "python", "sql"):
+            assert any(keyword.arg == "step" for keyword in call.keywords)
     ast.parse(SUPERVISOR)
     ast.parse("PHASE='full'\n" + PROGRESS)
     ast.parse("PGID='synthetic'\nREDISID='synthetic'\n" + VERIFY)
