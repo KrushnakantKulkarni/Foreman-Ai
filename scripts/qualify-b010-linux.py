@@ -21,7 +21,7 @@ import xml.etree.ElementTree as ET
 
 BRANCH = "refs/heads/qualification/b010-linux"
 REPOSITORY = "KrushnakantKulkarni/Foreman-Ai"
-LOCK_SHA256 = "277e8d953075fa284056d222dac19d358a638b20baad07de1947aa6aa1159ded"
+LOCK_SHA256 = "91782689d66d6163d5deb0ac207c891198d671624f3ec172aab1b8ba066d4ddc"
 GIB = 1024 ** 3
 MOUNTS = ("app", "tests", "alembic", "scripts", "pyproject.toml", "uv.lock", "alembic.ini")
 IMAGES = ("python:3.12-slim", "pgvector/pgvector:pg16", "redis:7.4-alpine")
