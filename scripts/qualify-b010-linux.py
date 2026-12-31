@@ -67,7 +67,10 @@ import json, pathlib, re
 p = pathlib.Path('/tmp/' + PHASE + '.log')
 data = p.read_bytes() if p.exists() else b''
 done = len(re.findall(rb'^tests/[^\r\n]+ (?:PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)(?: |$)', data, re.M))
-print(json.dumps({'completed': done, 'bytes': len(data)}))
+pidfile = pathlib.Path('/tmp/' + PHASE + '.pid')
+pid = pidfile.read_text().strip() if pidfile.exists() else ''
+alive = pid.isdecimal() and (pathlib.Path('/proc') / pid).is_dir()
+print(json.dumps({'completed': done, 'bytes': len(data), 'supervisor_alive': alive}))
 '''
 
 VERIFY = r'''
@@ -90,12 +93,13 @@ for dist in md.distributions():
     name = normalize(dist.metadata['Name'])
     assert dist.version in allowed.get(name, set()), 'Installed distribution outside lock'
     versions[name] = dist.version
-with psycopg.connect(os.environ['DATABASE_URL'].replace('postgresql+psycopg://', 'postgresql://')) as conn:
+with psycopg.connect(os.environ['DATABASE_URL'].replace('postgresql+psycopg://', 'postgresql://'), application_name='b010_qualification_helper') as conn:
     row = conn.execute("SELECT current_database(), current_user, current_schema(), (SELECT system_identifier::text FROM pg_control_system()), (SELECT extversion FROM pg_extension WHERE extname='vector')").fetchone()
     assert row[:3] == ('foreman_test', 'b010_qual', 'public') and row[3] == PGID and row[4]
     for setting in ('fsync', 'synchronous_commit', 'full_page_writes'):
         assert conn.execute('SHOW ' + setting).fetchone()[0] == 'on'
     assert not conn.execute("SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid()").fetchone()
+assert conn.closed
 async def check():
     client = redis.Redis.from_url(os.environ['LOCAL_REDIS_URL'])
     try: assert (await client.info('server'))['run_id'] == REDISID
@@ -111,7 +115,24 @@ for name, module in list(sys.modules.items()):
     file = getattr(module, '__file__', None)
     if (name == 'app' or name.startswith('app.')) and file:
         assert pathlib.Path(file).resolve().is_relative_to('/work/app')
-print(json.dumps({'python': sys.version.split()[0], 'distributions': versions, 'identities_verified': True}))
+print(json.dumps({'python': sys.version.split()[0], 'distributions': versions, 'identities_verified': True, 'database_probe_closed': conn.closed}))
+'''
+
+READINESS = r'''
+import asyncio, json
+from app.checkpointer.postgres_saver import setup_checkpointer
+from app.documents.ingestion import cleanup_resource
+async def check():
+    checkpoint = await setup_checkpointer()
+    driver = checkpoint.connection
+    try:
+        cursor = await driver.execute("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid()) AS others")
+        assert not (await cursor.fetchone())['others']
+    finally:
+        await cleanup_resource(checkpoint.close, 'qualification readiness connection')
+    assert driver.closed and checkpoint.connection is None
+    print(json.dumps({'preparation_connections_closed': True, 'preparation_other_sessions': 0}))
+asyncio.run(check())
 '''
 
 
@@ -164,6 +185,7 @@ class Qualification:
         for name in ("resources.jsonl", "diagnostics.jsonl"):
             (self.public / name).touch()
         self.serial = 0
+        self._pytest_running = False
         self.owned = []
         suffix = os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
         if not re.fullmatch(r"\d+-\d+", suffix):
@@ -174,7 +196,8 @@ class Qualification:
         self.image = self.prefix + "-python:locked"
         self.summary = {"status": "incomplete", "source_commit": os.environ["GITHUB_SHA"],
                         "lock_sha256": LOCK_SHA256, "collection_count": None, "pytest_exit": None,
-                        "phase": "preflight", "cleanup_ok": False}
+                        "phase": "preflight", "cleanup_ok": False,
+                        "monitoring": "filesystem_and_container_only", "helper_sql_during_pytest_attempts": 0}
         self.save()
 
     def save(self):
@@ -309,7 +332,8 @@ class Qualification:
         self.docker("exec", self.runner, "python", "-B", "scripts/recover-interrupted.py",
             "--host", "127.0.0.1", "--port", "5432", "--database", "foreman_test", "--apply",
             "--workers-stopped", "--resources-stopped", "--maintenance-stopped", "checkpoint-bootstrap")
-        self.python("import asyncio\nfrom app.checkpointer.postgres_saver import require_checkpoint_schema\nasyncio.run(require_checkpoint_schema())")
+        self.summary.update(json.loads(self.python(READINESS)))
+        self.summary.update(self.filesystem_usage())
         self.save()
 
     def interrupt(self, phase, proc):
@@ -317,25 +341,41 @@ class Qualification:
         proc.wait(timeout=45)
 
     def sql(self, query):
-        return self.docker("exec", self.pg, "psql", "-U", "b010_qual", "-d", "foreman_test",
+        if self._pytest_running:
+            self.summary["helper_sql_during_pytest_attempts"] += 1
+            raise Refused("helper_database_access_during_pytest")
+        return self.docker("exec", "-e", "PGAPPNAME=b010_qualification_helper", self.pg, "psql", "-U", "b010_qual", "-d", "foreman_test",
                            "-At", "-v", "ON_ERROR_STOP=1", "-c", query)[1]
+
+    def filesystem_usage(self):
+        # File sizes are observational, not a transactionally consistent database size.
+        values = {}
+        for name, path in (("cluster_file_bytes", "/var/lib/postgresql/data"),
+                           ("wal_directory_bytes", "/var/lib/postgresql/data/pg_wal")):
+            output = self.docker("exec", self.pg, "find", path, "-ignore_readdir_race",
+                                 "-type", "f", "-printf", "%s\\n")[1]
+            sizes = [int(line) for line in output.splitlines()]
+            if any(size < 0 for size in sizes):
+                raise Refused("invalid_filesystem_measurement")
+            values[name] = sum(sizes)
+        return values
 
     def append(self, name, value):
         with (self.public / name).open("a") as stream:
             stream.write(json.dumps(value) + "\n")
 
     def diagnostics(self):
-        # Aggregate counts only: no session IDs, queries, payloads or correlations.
-        row = self.sql("SELECT count(*), count(*) FILTER (WHERE wait_event_type='Lock'), "
-            "count(*) FILTER (WHERE state='idle in transaction') FROM pg_stat_activity WHERE datname='foreman_test';")
-        values = [int(value) for value in row.strip().split("|")]
-        self.append("diagnostics.jsonl", dict(zip(("sessions", "lock_waiters", "idle_transactions"), values)))
+        self.append("diagnostics.jsonl", {"kind": "process_status",
+            "container_running": [bool(self.inspect(name)["State"]["Running"]) for name in self.owned]})
 
     def phase(self, phase, limit):
         self.summary["phase"] = phase
         self.save()
         print("B010 phase: " + phase, flush=True)
         self.python("from pathlib import Path\nPath('/tmp/supervisor.py').write_text(" + repr(SUPERVISOR) + ")")
+        if self.summary.get("preparation_connections_closed") is not True:
+            raise Refused("preparation_connection_cleanup_unverified")
+        self._pytest_running = True
         output = (self.private / (phase + "-exec.log")).open("wb")
         proc = subprocess.Popen(["docker", "exec", self.runner, "python", "-B", "/tmp/supervisor.py", phase],
                                 stdout=output, stderr=subprocess.STDOUT)
@@ -352,12 +392,15 @@ class Qualification:
                 if progress["completed"] > completed:
                     completed, last_progress = progress["completed"], time.monotonic()
                 memory, disk = self.capacity(512 * 1024 ** 2, 2 * GIB)
-                db, wal = [int(value) for value in self.sql("SELECT pg_database_size('foreman_test'), COALESCE(sum(size),0)::bigint FROM pg_ls_waldir();").strip().split("|")]
-                usage = self.docker("stats", "--no-stream", "--format", "{{.MemPerc}}", *self.owned)[1]
-                percents = [float(value.rstrip("%")) for value in usage.split()]
+                storage = self.filesystem_usage()
+                usage = self.docker("stats", "--no-stream", "--format", "{{.MemPerc}}|{{.CPUPerc}}", *self.owned)[1]
+                samples = [[float(value.rstrip("%")) for value in line.split("|")] for line in usage.splitlines()]
+                running = [bool(self.inspect(name)["State"]["Running"]) for name in self.owned]
                 self.append("resources.jsonl", {"phase": phase, "seconds": round(time.monotonic() - started),
                     "completed": completed, "host_available_bytes": memory, "docker_free_bytes": disk,
-                    "database_bytes": db, "wal_bytes": wal, "container_memory_percent": percents})
+                    **storage, "container_memory_percent": [item[0] for item in samples],
+                    "container_cpu_percent": [item[1] for item in samples], "container_running": running,
+                    "supervisor_alive": progress["supervisor_alive"]})
                 print(f"B010 progress: {completed} cases completed", flush=True)
                 stalled = time.monotonic() - last_progress
                 if stalled >= 120:
@@ -388,6 +431,7 @@ class Qualification:
                 proc.terminate()
                 proc.wait(timeout=10)
         result = json.loads(self.python("from pathlib import Path\nprint(Path('/tmp/" + phase + ".result.json').read_text())"))
+        self._pytest_running = False  # Supervisor wrote this only after pytest exited.
         self.summary[phase + "_pytest_exit"] = result["pytest_exit"]
         self.summary[phase + "_seconds"] = result["seconds"]
         if phase == "collect":
@@ -459,6 +503,7 @@ def self_check():
     ast.parse(SUPERVISOR)
     ast.parse("PHASE='full'\n" + PROGRESS)
     ast.parse("PGID='synthetic'\nREDISID='synthetic'\n" + VERIFY)
+    ast.parse(READINESS)
     raw = '<testsuite><properties><property value="PRIVATE"/></properties><testcase name="PRIVATE" classname="PRIVATE" time="1"><failure message="PRIVATE">PRIVATE</failure><system-out>PRIVATE</system-out></testcase><testcase time="0"/></testsuite>'
     safe, counts, coverage = sanitized_junit(raw)
     assert "PRIVATE" not in safe and "system-out" not in safe and "properties" not in safe

@@ -18,7 +18,7 @@ STATES = frozenset(("active", "idle", "idle in transaction", "idle in transactio
     "fastpath function call", "disabled", "starting", "unknown"))
 WAITS = frozenset(("Activity", "BufferPin", "Client", "Extension", "IO", "IPC", "Lock", "LWLock", "Timeout", "none", "unknown"))
 AGES = frozenset(("lt_1s", "1_5s", "5_30s", "30_120s", "ge_120s", "unknown"))
-FLAGS = ("lifecycle_known", "driver_status_known", "created", "checked_out", "pool_checked_in", "close_started", "close_completed", "driver_closed")
+FLAGS = ("lifecycle_known", "driver_status_known", "synchronous_driver", "created", "checked_out", "pool_checked_in", "close_started", "close_completed", "driver_closed")
 OUT = Path("/tmp/b010-session-diagnostics.jsonl")
 PREDICATE = "WHERE datname=current_database() AND pid<>pg_backend_pid()"
 GUARD_QUERY = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity " + PREDICATE + ") AS others"
@@ -123,6 +123,7 @@ def _track(connection):
     if state is None:
         state = {"owner": "unknown", "source": "unknown", "test": _ordinal, "born": time.monotonic(),
                  "driver_ref": weakref.ref(connection),
+                 "synchronous_driver": False,
                  "created": True, "checked_out": False, "pool_checked_in": False,
                  "close_started": False, "close_completed": False, "driver_closed": False, "checkins": 0}
         connection._b010_lifecycle = state
@@ -143,6 +144,21 @@ async def _observe_close(connection, original_close):
         state["close_started"] = True
     try:
         result = await original_close(connection)
+    except BaseException:
+        if state:
+            _observe(lambda: state.update(driver_closed=bool(connection.closed)))
+        raise
+    if state:
+        _observe(lambda: state.update(driver_closed=bool(connection.closed), close_completed=bool(connection.closed)))
+    return result
+
+
+def _observe_sync_close(connection, original_close):
+    state = _observe(_track, connection)
+    if state:
+        state["close_started"] = True
+    try:
+        result = original_close(connection)
     except BaseException:
         if state:
             _observe(lambda: state.update(driver_closed=bool(connection.closed)))
@@ -227,7 +243,8 @@ def install(application_engine):
         return
     if os.environ.get("B010_SESSION_DIAGNOSTICS") != "1" or os.environ.get("B010_DISPOSABLE_REDIS") != "1":
         raise RuntimeError("Session diagnostics require disposable qualification opt-in")
-    from psycopg import AsyncConnection, AsyncCursor
+    import psycopg
+    from psycopg import AsyncConnection, AsyncCursor, Connection
     from sqlalchemy import event
     from sqlalchemy.engine import Engine
     from app.checkpointer import postgres_saver
@@ -245,6 +262,10 @@ def install(application_engine):
 
     original_connect = AsyncConnection.connect.__func__
     original_close = AsyncConnection.close
+    original_sync_connect = Connection.connect.__func__
+    original_sync_close = Connection.close
+    sync_alias_matches = (getattr(psycopg.connect, "__self__", None) is Connection
+                          and getattr(psycopg.connect, "__func__", None) is original_sync_connect)
 
     async def connect(cls, *args, **kwargs):
         checkpoint = issubclass(cls, SnapshotConnection)
@@ -259,9 +280,19 @@ def install(application_engine):
     async def close(connection):
         return await _observe_close(connection, original_close)
 
+    def sync_connect(cls, *args, **kwargs):
+        connection = original_sync_connect(cls, *args, **kwargs)
+        state = _observe(_track, connection)
+        if state:
+            state["synchronous_driver"] = True
+        return connection
+
+    def sync_close(connection):
+        return _observe_sync_close(connection, original_sync_close)
+
     def state_for(dbapi):
-        driver = getattr(dbapi, "driver_connection", None)
-        return _track(driver) if isinstance(driver, AsyncConnection) else None
+        driver = getattr(dbapi, "driver_connection", dbapi)
+        return _track(driver) if isinstance(driver, (AsyncConnection, Connection)) else None
 
     def checkout(dbapi, record, proxy):
         state = state_for(dbapi)
@@ -275,7 +306,7 @@ def install(application_engine):
 
     def engine_connect(connection):
         driver = connection.connection.driver_connection
-        if isinstance(driver, AsyncConnection):
+        if isinstance(driver, (AsyncConnection, Connection)):
             state = _track(driver)
             owner = _engines.get(connection.engine, "unknown")
             state.update(owner=owner, source=owner)
@@ -284,6 +315,10 @@ def install(application_engine):
     maintenance.create_async_engine = wrap_engine_factory(maintenance.create_async_engine, "maintenance")
     AsyncConnection.connect = classmethod(connect)
     AsyncConnection.close = close
+    Connection.connect = classmethod(sync_connect)
+    Connection.close = sync_close
+    if sync_alias_matches:
+        psycopg.connect = Connection.connect
     postgres_saver.AsyncConnection = SnapshotConnection
     event.listen(Engine, "checkout", lambda *args: _observe(checkout, *args))
     event.listen(Engine, "checkin", lambda *args: _observe(checkin, *args))
@@ -325,6 +360,14 @@ def self_check():
             connection.closed = True
         asyncio.run(_observe_close(driver, closed))
         assert calls == ["close"] and state["close_completed"] and state["driver_closed"]
+        driver.closed = False
+        state["synchronous_driver"] = True
+        def sync_closed(connection):
+            calls.append("sync_close")
+            connection.closed = True
+            return "original result"
+        assert _observe_sync_close(driver, sync_closed) == "original result"
+        assert calls == ["close", "sync_close"] and state["close_completed"]
         row = {"others": True, "b010_snapshot": [{"pid": 987654321, "backend_type": "client backend",
             "state": "idle", "wait_event_type": "Client", "backend_age": 0.1, "transaction_age": None,
             "private": "DO_NOT_PUBLISH"}]}
