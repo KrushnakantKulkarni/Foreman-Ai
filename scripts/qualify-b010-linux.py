@@ -18,6 +18,8 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 
+from b010_session_diagnostics import validate_record, self_check as diagnostic_self_check
+
 
 BRANCH = "refs/heads/qualification/b010-linux"
 REPOSITORY = "KrushnakantKulkarni/Foreman-Ai"
@@ -38,8 +40,11 @@ else:
     args += ['--basetemp', '/tmp/b010-full', '-vv', '--tb=short', '--durations=30',
              '--maxfail=1', '-o', 'faulthandler_timeout=60', '--junitxml=/tmp/full.xml']
 started = time.monotonic()
+child_environment = os.environ.copy()
+if phase == 'full':
+    child_environment['B010_SESSION_DIAGNOSTICS'] = '1'
 with open('/tmp/' + phase + '.log', 'wb') as output:
-    child = subprocess.Popen(args, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+    child = subprocess.Popen(args, stdout=output, stderr=subprocess.STDOUT, start_new_session=True, env=child_environment)
     def interrupt(signum, frame):
         if child.poll() is None:
             os.killpg(child.pid, signal.SIGINT)
@@ -403,6 +408,11 @@ class Qualification:
             (self.public / "junit.xml").write_text(safe)
             self.summary["counts"], self.summary["integration_coverage"] = counts, coverage
             self.summary["reported_cases"] = sum(counts[key] for key in ("passed", "failed", "errors", "skipped"))
+            diagnostics = self.python("from pathlib import Path\np=Path('/tmp/b010-session-diagnostics.jsonl')\nprint(p.read_text() if p.exists() else '')")
+            records = [validate_record(json.loads(line)) for line in diagnostics.splitlines() if line.strip()]
+            for record in records:
+                self.append("diagnostics.jsonl", record)
+            self.summary["session_diagnostic_records"] = len(records)
         self.save()
         if monitor_failure is not None:
             raise Refused("monitor_failed")
@@ -445,6 +455,7 @@ class Qualification:
 
 
 def self_check():
+    diagnostic_self_check()
     ast.parse(SUPERVISOR)
     ast.parse("PHASE='full'\n" + PROGRESS)
     ast.parse("PGID='synthetic'\nREDISID='synthetic'\n" + VERIFY)

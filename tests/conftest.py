@@ -3,6 +3,7 @@ import sys
 import asyncio
 import ipaddress
 import socket
+from contextlib import nullcontext
 
 import pytest
 import pytest_asyncio
@@ -47,6 +48,20 @@ from app.db.session import engine as app_engine
 from app.documents.ingestion import resource_admission_blocked
 
 
+_session_diagnostics = None
+if os.environ.get("B010_SESSION_DIAGNOSTICS") == "1":
+    from scripts import b010_session_diagnostics as _session_diagnostics
+    _session_diagnostics.install(app_engine)
+    create_async_engine = _session_diagnostics.wrap_engine_factory(create_async_engine, "fixture")
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_runtest_setup(item):
+        _session_diagnostics.begin_test()
+
+    def pytest_sessionfinish(session, exitstatus):
+        _session_diagnostics.finish()
+
+
 @pytest.fixture(autouse=True)
 def clean_resource_admission():
     resource_admission_blocked.clear()
@@ -83,7 +98,8 @@ async def setup_and_teardown_db():
 
         from app.checkpointer.postgres_saver import setup_checkpointer
         from app.documents.ingestion import cleanup_resource
-        bootstrap = await setup_checkpointer(offline=True)
+        with (_session_diagnostics.fixture_source() if _session_diagnostics else nullcontext()):
+            bootstrap = await setup_checkpointer(offline=True)
         await cleanup_resource(bootstrap.close, 'test offline checkpoint bootstrap')
 
         async_session = async_sessionmaker(
