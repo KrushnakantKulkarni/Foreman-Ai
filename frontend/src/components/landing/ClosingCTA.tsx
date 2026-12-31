@@ -1,4 +1,5 @@
 import { BUILDER_PROFILE } from './builderProfile'
+import DemoRequestForm from './DemoRequestForm'
 import './IndustrialLanding.css'
 
 function ClosingCTA({ portfolioMode = false }: { portfolioMode?: boolean }) {
@@ -8,9 +9,8 @@ function ClosingCTA({ portfolioMode = false }: { portfolioMode?: boolean }) {
         <div className="closing-cta-sage">
           <h2 id="request-demo-heading">Experience Foreman AI.</h2>
           <p className="closing-cta-sage__text">Request access to the interactive platform.</p>
-          <a className="closing-cta-sage__button" href={BUILDER_PROFILE.requestDemoHref}>
-            Request Demo
-          </a>
+          <DemoRequestForm />
+          <a className="portfolio-demo-contact" href={BUILDER_PROFILE.requestDemoHref}>Prefer to contact the creator?</a>
           <p className="closing-cta-sage__note">
             Browser simulations on this page are illustrative and send no requests. Real governed execution runs only on the private platform — approved testers should use the private application link provided separately by the project owner.
           </p>

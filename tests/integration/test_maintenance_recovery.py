@@ -16,6 +16,7 @@ from app.api.routes import threads
 from app.auth.tokens import create_access_token
 from app.checkpointer.postgres_saver import setup_checkpointer
 from app.core.maintenance import INTERRUPTED_EXECUTION, MaintenanceRefused, maintenance_lock
+from app.core.config import settings
 from app.db.models import Agent, Approval, BudgetReservation, Document, DocumentUpload, EmailDeliveryReservation, FeatureFlag, IdempotencyKey, Thread, ToolCall, User
 from app.db.repository import DocumentRepository
 from app.db.session import engine
@@ -258,6 +259,7 @@ async def test_embedding_recovery_preserves_vectors_attempts_and_exposure(client
         assert (ledger.operation_id, ledger.status, ledger.reserved_microusd) == (attempt, "uncertain", 90)
 
     create = AsyncMock(return_value=reply([item(0)], {"prompt_tokens": 1000}))
+    monkeypatch.setattr(settings, "openai_api_key", "synthetic-embedding-test-only")
     sdk = SimpleNamespace(embeddings=SimpleNamespace(with_raw_response=SimpleNamespace(create=create)), close=AsyncMock())
     monkeypatch.setattr(embeddings, "AsyncOpenAI", lambda **_: sdk)
     async with lifespan(app):

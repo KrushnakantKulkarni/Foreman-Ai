@@ -16,6 +16,7 @@ from app.core.idempotency import reconcile_interrupted_run
 from app.core.maintenance import INTERRUPTED_EXECUTION, MaintenanceRefused, maintenance_lock
 from app.db.repository import DocumentRepository, ThreadRepository
 from app.db.session import engine
+from app.checkpointer.postgres_saver import CheckpointSchemaError
 
 
 async def recover(args: argparse.Namespace) -> None:
@@ -31,6 +32,15 @@ async def recover(args: argparse.Namespace) -> None:
         raise MaintenanceRefused("configured database target does not match the expected target")
     if args.apply and not (args.workers_stopped and args.resources_stopped):
         raise MaintenanceRefused("apply requires verified worker shutdown and resource termination")
+
+    if args.operation == 'checkpoint-bootstrap':
+        if not (args.apply and args.workers_stopped and args.resources_stopped and args.maintenance_stopped):
+            raise MaintenanceRefused('checkpoint bootstrap requires explicit offline worker, resource and maintenance shutdown attestation')
+        from app.checkpointer.postgres_saver import setup_checkpointer
+        from app.documents.ingestion import cleanup_resource
+        bootstrap = await setup_checkpointer(offline=True)
+        await cleanup_resource(bootstrap.close, 'offline checkpoint bootstrap')
+        return
 
     async with asyncio.timeout(15):
         async with maintenance_lock(exclusive=True, read_only=not args.apply, database=args.database) as lock:
@@ -91,7 +101,9 @@ def main() -> int:
     parser.add_argument("--apply", action="store_true", help="authorize durable mutation; default is read-only")
     parser.add_argument("--workers-stopped", action="store_true", help="attest all workers were verified stopped")
     parser.add_argument("--resources-stopped", action="store_true", help="attest relevant active resources were verified stopped")
+    parser.add_argument('--maintenance-stopped', action='store_true', help='attest all other maintenance/bootstrap actors are stopped and prevented from starting')
     operations = parser.add_subparsers(dest="operation", required=True)
+    operations.add_parser('checkpoint-bootstrap', help='offline checkpoint schema initialization; requires operator-controlled exclusion')
     execution = operations.add_parser("execution")
     execution.add_argument("--user", type=UUID, required=True)
     execution.add_argument("--thread", type=UUID, required=True)
@@ -107,6 +119,9 @@ def main() -> int:
         asyncio.run(recover(args))
     except MaintenanceRefused as exc:
         print(f"Recovery refused: {exc}", file=sys.stderr)
+        return 1
+    except CheckpointSchemaError as exc:
+        print(f'Checkpoint bootstrap refused: {exc}', file=sys.stderr)
         return 1
     except Exception:
         print("Recovery outcome unconfirmed; verify durable state using dry-run before any retry.", file=sys.stderr)

@@ -60,7 +60,7 @@ class Settings(BaseSettings):
     environment: str = "local"
     database_url: str = Field(repr=False, default="postgresql+psycopg://foreman:foreman@db:5432/foreman")
     log_level: str = "DEBUG"
-    checkpoint_auto_setup: bool = True
+    checkpoint_auto_setup: bool = False
     SECRET_KEY: str = Field(repr=False)
 
     @model_validator(mode="after")
@@ -99,6 +99,20 @@ class Settings(BaseSettings):
     local_redis_url: str | None = Field(default=None, repr=False)
     redis_timeout_seconds: float = 3.0
     cors_allowed_origins: list[str] = []
+
+    demo_intake_enabled: bool = False
+    demo_intake_relay_secret: SecretStr | None = Field(default=None, repr=False)
+
+    @model_validator(mode="after")
+    def validate_demo_intake(self):
+        if self.demo_intake_enabled:
+            secret = self.demo_intake_relay_secret
+            value = secret.get_secret_value() if secret else ""
+            # Provision at least 32 random bytes encoded as hex or base64; length cannot prove entropy.
+            if not (43 <= len(value) <= 256 and value.isascii()
+                    and value.isprintable() and not any(char.isspace() for char in value)):
+                raise ValueError("Invalid demo intake relay configuration")
+        return self
 
     demo_daily_budget_microusd: int = Field(default=100_000, ge=0, le=2**63 - 1)
     owner_daily_budget_microusd: int = Field(default=1_000_000, ge=0, le=2**63 - 1)

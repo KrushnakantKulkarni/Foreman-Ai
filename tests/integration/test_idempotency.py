@@ -621,7 +621,7 @@ async def test_b004b2_invoke_atomic_admission_failure_and_replay(
     monkeypatch.setattr(settings, "openai_api_key", "test-only")
     monkeypatch.setattr(settings, "llm_provider", "openai")
     monkeypatch.setattr(settings, "llm_model", "mock-model")
-    monkeypatch.setattr(settings, "checkpoint_auto_setup", True)
+    monkeypatch.setattr(settings, "checkpoint_auto_setup", False)
     monkeypatch.setattr(threads, "OpenAIAdapter", lambda **_: gateway)
     monkeypatch.setattr(threads, "metered_chat", lambda **kw: gateway.chat(kw["request"]))
 
@@ -738,7 +738,7 @@ async def test_b004b2_sensitive_resume_uncertain_recovery_and_atomicity(
         usage=Usage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
     )
     monkeypatch.setattr(settings, "llm_provider", "anthropic")
-    monkeypatch.setattr(settings, "checkpoint_auto_setup", True)
+    monkeypatch.setattr(settings, "checkpoint_auto_setup", False)
 
     cp = get_checkpointer()
     await cp.setup()
@@ -891,7 +891,7 @@ async def test_b004b2_expire_endpoint_real_idempotency_and_concurrency(
         usage=Usage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
     )
     monkeypatch.setattr(settings, "llm_provider", "anthropic")
-    monkeypatch.setattr(settings, "checkpoint_auto_setup", True)
+    monkeypatch.setattr(settings, "checkpoint_auto_setup", False)
 
     cp = get_checkpointer()
     await cp.setup()
@@ -999,7 +999,7 @@ async def test_b004d_cancellation_after_reservation_insertion(
         raise asyncio.CancelledError()
 
     monkeypatch.setattr(settings, "llm_provider", "anthropic")
-    monkeypatch.setattr(settings, "checkpoint_auto_setup", True)
+    monkeypatch.setattr(settings, "checkpoint_auto_setup", False)
     gateway = AsyncMock()
     gateway.chat.return_value = LLMResponse(
         content="",
@@ -1127,7 +1127,7 @@ async def test_rev_d07_concurrent_http_resume_idempotency(
         usage=Usage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
     )
     monkeypatch.setattr(settings, "llm_provider", "anthropic")
-    monkeypatch.setattr(settings, "checkpoint_auto_setup", True)
+    monkeypatch.setattr(settings, "checkpoint_auto_setup", False)
 
     cp = get_checkpointer()
     await cp.setup()
@@ -1227,7 +1227,7 @@ async def test_rev_d08_historical_resume_replay_after_subsequent_run(
         usage=Usage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
     )
     monkeypatch.setattr(settings, "llm_provider", "anthropic")
-    monkeypatch.setattr(settings, "checkpoint_auto_setup", True)
+    monkeypatch.setattr(settings, "checkpoint_auto_setup", False)
 
     cp = get_checkpointer()
     await cp.setup()

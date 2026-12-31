@@ -23,10 +23,11 @@ from app.documents.ingestion import drain_cleanup, cleanup_resource, resource_ad
 from app.core.cors import configure_cors
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.tools.audit import initialize_audit
+from app.checkpointer.postgres_saver import require_checkpoint_schema
 from fastapi import FastAPI, HTTPException
 from app.api.routes import agents as agents_router
 from app.api.routes import threads as threads_router
-from app.api.routes import demo_requests, documents
+from app.api.routes import demo_intake, demo_requests, documents
 
 # 1. Lifespan: Runs when the app starts and stops
 @asynccontextmanager
@@ -47,9 +48,11 @@ async def lifespan(app: FastAPI):
     )
     logger = structlog.get_logger()
     logger.info("app_starting", environment=settings.environment)
+    app.state.maintenance_lock = None
     
     try:
         async with maintenance_lock() as lock:
+            await require_checkpoint_schema()
             initialize_audit()
             initialize_observability()
             app.state.maintenance_lock = lock
@@ -86,6 +89,7 @@ app.include_router(auth.router)
 app.include_router(agents_router.router)
 app.include_router(threads_router.router, dependencies=[Depends(require_worker)])
 app.include_router(demo_requests.router)
+app.include_router(demo_intake.router)
 app.include_router(documents.router, dependencies=[Depends(require_worker)])
 app.middleware("http")(csrf_middleware)
 app.middleware("http")(request_id_middleware)

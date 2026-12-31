@@ -111,7 +111,7 @@ async def test_run_scoped_transitions_and_safe_recovery(owned, setup_and_teardow
         content="Done", model="mock",
         usage=Usage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
     )
-    monkeypatch.setattr(settings, "checkpoint_auto_setup", True)
+    monkeypatch.setattr(settings, "checkpoint_auto_setup", False)
     cp = get_checkpointer()
     await cp.setup()
     try:

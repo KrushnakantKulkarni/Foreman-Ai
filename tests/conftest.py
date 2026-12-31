@@ -81,6 +81,11 @@ async def setup_and_teardown_db():
                 )
             )
 
+        from app.checkpointer.postgres_saver import setup_checkpointer
+        from app.documents.ingestion import cleanup_resource
+        bootstrap = await setup_checkpointer(offline=True)
+        await cleanup_resource(bootstrap.close, 'test offline checkpoint bootstrap')
+
         async_session = async_sessionmaker(
             engine, expire_on_commit=False
         )

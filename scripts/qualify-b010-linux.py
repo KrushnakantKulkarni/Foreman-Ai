@@ -1,0 +1,503 @@
+"""One hosted qualification run; raw output stays on the disposable runner.
+
+Only --self-check is permitted locally. Public evidence is rebuilt from numeric
+fields: pytest output, exception messages, SQL and audit records are never copied.
+"""
+
+import ast
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+
+
+BRANCH = "refs/heads/qualification/b010-linux"
+REPOSITORY = "KrushnakantKulkarni/Foreman-Ai"
+LOCK_SHA256 = "277e8d953075fa284056d222dac19d358a638b20baad07de1947aa6aa1159ded"
+GIB = 1024 ** 3
+MOUNTS = ("app", "tests", "alembic", "scripts", "pyproject.toml", "uv.lock", "alembic.ini")
+IMAGES = ("python:3.12-slim", "pgvector/pgvector:pg16", "redis:7.4-alpine")
+
+# This supervisor records the actual pytest exit even when the monitor interrupts.
+SUPERVISOR = r'''
+import json, os, pathlib, signal, subprocess, sys, time
+phase = sys.argv[1]
+pathlib.Path('/tmp/' + phase + '.pid').write_text(str(os.getpid()))
+args = ['python', '-B', '-m', 'pytest', 'tests/', '-p', 'no:cacheprovider']
+if phase == 'collect':
+    args += ['--collect-only', '-q']
+else:
+    args += ['--basetemp', '/tmp/b010-full', '-vv', '--tb=short', '--durations=30',
+             '--maxfail=1', '-o', 'faulthandler_timeout=60', '--junitxml=/tmp/full.xml']
+started = time.monotonic()
+with open('/tmp/' + phase + '.log', 'wb') as output:
+    child = subprocess.Popen(args, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+    def interrupt(signum, frame):
+        if child.poll() is None:
+            os.killpg(child.pid, signal.SIGINT)
+            try: child.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid, signal.SIGTERM)
+                try: child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    os.killpg(child.pid, signal.SIGKILL)
+    signal.signal(signal.SIGINT, interrupt)
+    signal.signal(signal.SIGTERM, interrupt)
+    code = child.wait()
+pathlib.Path('/tmp/' + phase + '.result.json').write_text(json.dumps({
+    'pytest_exit': code, 'seconds': round(time.monotonic() - started, 3)}))
+sys.exit(0)
+'''
+
+PROGRESS = r'''
+import json, pathlib, re
+p = pathlib.Path('/tmp/' + PHASE + '.log')
+data = p.read_bytes() if p.exists() else b''
+done = len(re.findall(rb'^tests/[^\r\n]+ (?:PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)(?: |$)', data, re.M))
+print(json.dumps({'completed': done, 'bytes': len(data)}))
+'''
+
+VERIFY = r'''
+import asyncio, importlib.metadata as md, json, os, pathlib, re, socket, sys, tomllib
+import psycopg, redis.asyncio as redis
+assert sys.version_info[:2] == (3, 12)
+assert not pathlib.Path('/work/.env').exists() and not pathlib.Path('/work/.venv').exists()
+assert not any(k.startswith(('AWS_', 'GOOGLE_', 'GCP_', 'UPSTASH_', 'OPENAI_', 'ANTHROPIC_',
+    'MAILGUN_', 'LANGFUSE_', 'LANGSMITH_', 'GITHUB_', 'ACTIONS_')) for k in os.environ)
+assert {name for _, name in socket.if_nameindex()} == {'lo'}
+assert len(pathlib.Path('/proc/net/route').read_text().splitlines()) == 1
+assert all(line.split()[-1] == 'lo' for line in pathlib.Path('/proc/net/ipv6_route').read_text().splitlines())
+locked = tomllib.loads(pathlib.Path('/work/uv.lock').read_text())
+normalize = lambda name: re.sub(r'[-_.]+', '-', name).lower()
+allowed = {}
+for package in locked['package']:
+    allowed.setdefault(normalize(package['name']), set()).add(package['version'])
+versions = {}
+for dist in md.distributions():
+    name = normalize(dist.metadata['Name'])
+    assert dist.version in allowed.get(name, set()), 'Installed distribution outside lock'
+    versions[name] = dist.version
+with psycopg.connect(os.environ['DATABASE_URL'].replace('postgresql+psycopg://', 'postgresql://')) as conn:
+    row = conn.execute("SELECT current_database(), current_user, current_schema(), (SELECT system_identifier::text FROM pg_control_system()), (SELECT extversion FROM pg_extension WHERE extname='vector')").fetchone()
+    assert row[:3] == ('foreman_test', 'b010_qual', 'public') and row[3] == PGID and row[4]
+    for setting in ('fsync', 'synchronous_commit', 'full_page_writes'):
+        assert conn.execute('SHOW ' + setting).fetchone()[0] == 'on'
+    assert not conn.execute("SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid()").fetchone()
+async def check():
+    client = redis.Redis.from_url(os.environ['LOCAL_REDIS_URL'])
+    try: assert (await client.info('server'))['run_id'] == REDISID
+    finally: await client.aclose()
+asyncio.run(check())
+import app.main
+from app.core.config import settings
+assert not settings.demo_intake_enabled and not settings.checkpoint_auto_setup
+assert settings.email_delivery_mode == 'simulated' and not settings.langfuse_enabled
+assert not settings.openai_api_key and not settings.anthropic_api_key and not settings.mailgun_api_key
+assert not settings.upstash_redis_rest_url and not settings.upstash_redis_rest_token
+for name, module in list(sys.modules.items()):
+    file = getattr(module, '__file__', None)
+    if (name == 'app' or name.startswith('app.')) and file:
+        assert pathlib.Path(file).resolve().is_relative_to('/work/app')
+print(json.dumps({'python': sys.version.split()[0], 'distributions': versions, 'identities_verified': True}))
+'''
+
+
+class Refused(Exception):
+    pass
+
+
+def sanitized_junit(raw):
+    """Rebuild XML; never pass through text, attributes, names or properties."""
+    root = ET.fromstring(raw)
+    cases = list(root.iter("testcase"))
+    counts = dict(passed=0, failed=0, errors=0, skipped=0, windows_skips=0)
+    coverage = {name: [0, 0] for name in (
+        "test_demo_intake_redis", "test_demo_intake_combined", "test_local_redis",
+        "test_email_database_privileges")}
+    safe = ET.Element("testsuite", name="b010", tests=str(len(cases)))
+    for index, case in enumerate(cases):
+        duration = float(case.get("time", "0"))
+        if not 0 <= duration < 100000:
+            raise Refused("invalid_junit_duration")
+        item = ET.SubElement(safe, "testcase", name=f"case-{index + 1}", time=str(duration))
+        outcome = next((key for key in ("failure", "error", "skipped") if case.find(key) is not None), None)
+        key = {None: "passed", "failure": "failed", "error": "errors", "skipped": "skipped"}[outcome]
+        counts[key] += 1
+        if outcome:
+            detail = ET.SubElement(item, outcome, message="Details withheld from public evidence")
+            if outcome != "skipped":
+                text = case.find(outcome).text or ""
+                positions = re.findall(r"(?m)^((?:app|tests|scripts)/[A-Za-z0-9_/]+\.py):(\d+):", text)
+                detail.text = "\n".join(f"{file}:{int(line)}" for file, line in positions if Path(file).is_file())
+        if outcome == "skipped":
+            reason = ET.tostring(case.find("skipped"), encoding="unicode")
+            if "Windows Job Object" in reason or "Windows file sharing runtime test" in reason:
+                counts["windows_skips"] += 1
+        for module, values in coverage.items():
+            if module in case.get("classname", "").split("."):
+                values[0] += 1
+                values[1] += outcome is None
+    for key, value in (("failures", counts["failed"]), ("errors", counts["errors"]), ("skipped", counts["skipped"])):
+        safe.set(key, str(value))
+    return ET.tostring(safe, encoding="unicode"), counts, coverage
+
+
+class Qualification:
+    def __init__(self):
+        self.root = Path.cwd().resolve()
+        self.private = Path(tempfile.mkdtemp(prefix="b010-private-", dir=os.environ["RUNNER_TEMP"]))
+        self.public = Path(os.environ["RUNNER_TEMP"]) / "b010-public"
+        self.public.mkdir(exist_ok=False)
+        for name in ("resources.jsonl", "diagnostics.jsonl"):
+            (self.public / name).touch()
+        self.serial = 0
+        self.owned = []
+        suffix = os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
+        if not re.fullmatch(r"\d+-\d+", suffix):
+            raise Refused("invalid_run_identity")
+        self.prefix = "foreman-b010-full-qual-" + suffix
+        self.pg, self.redis, self.runner = (self.prefix + ending for ending in ("-pg", "-redis", "-runner"))
+        self.volume = self.prefix + "-pgdata"
+        self.image = self.prefix + "-python:locked"
+        self.summary = {"status": "incomplete", "source_commit": os.environ["GITHUB_SHA"],
+                        "lock_sha256": LOCK_SHA256, "collection_count": None, "pytest_exit": None,
+                        "phase": "preflight", "cleanup_ok": False}
+        self.save()
+
+    def save(self):
+        (self.public / "summary.json").write_text(json.dumps(self.summary, indent=2) + "\n")
+
+    def run(self, args, *, input=None, timeout=60, check=True):
+        self.serial += 1
+        output = self.private / f"command-{self.serial}.log"
+        with output.open("wb") as stream:
+            try:
+                result = subprocess.run(args, input=input.encode() if input is not None else None,
+                                        stdout=stream, stderr=subprocess.STDOUT, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                raise Refused("command_timeout") from None
+        if check and result.returncode:
+            raise Refused("command_failed")
+        return result.returncode, output.read_text(errors="replace")
+
+    def docker(self, *args, **kwargs):
+        return self.run(["docker", *args], **kwargs)
+
+    def inspect(self, name):
+        return json.loads(self.docker("inspect", name)[1])[0]
+
+    def python(self, code):
+        return self.docker("exec", "-i", self.runner, "python", "-B", "-", input=code)[1]
+
+    def capacity(self, minimum_memory=4 * GIB, minimum_disk=10 * GIB):
+        memory = int(re.search(r"^MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text(), re.M)[1]) * 1024
+        root = self.docker("info", "--format", "{{.DockerRootDir}}")[1].strip()
+        free = int(self.run(["sudo", "-n", "df", "-B1", "--output=avail", root])[1].splitlines()[-1])
+        if memory < minimum_memory or free < minimum_disk:
+            raise Refused("insufficient_host_capacity")
+        return memory, free
+
+    def create(self, name, args):
+        if self.docker("container", "inspect", name, check=False)[0] == 0:
+            raise Refused("container_name_in_use")
+        self.docker("create", "--name", name, "--label", "foreman.qualification=" + self.prefix, *args)
+        self.owned.append(name)
+        self.docker("start", name)
+
+    def prepare(self):
+        memory, disk = self.capacity()
+        self.summary["initial_available_bytes"] = memory
+        self.summary["initial_docker_free_bytes"] = disk
+        docker_memory = int(self.docker("info", "--format", "{{.MemTotal}}")[1])
+        if docker_memory < 3 * GIB:
+            raise Refused("insufficient_docker_capacity")
+        self.summary["docker_memory_bytes"] = docker_memory
+        if hashlib.sha256((self.root / "uv.lock").read_bytes()).hexdigest() != LOCK_SHA256:
+            raise Refused("lock_mismatch")
+        head = self.run(["git", "rev-parse", "HEAD"])[1].strip()
+        if head != self.summary["source_commit"]:
+            raise Refused("source_commit_mismatch")
+        for image in IMAGES:
+            self.docker("pull", image, timeout=240)
+        context = self.private / "build"
+        context.mkdir()
+        for name in ("pyproject.toml", "uv.lock"):
+            shutil.copyfile(self.root / name, context / name)
+        (context / "Dockerfile").write_text(
+            "FROM python:3.12-slim\nRUN python -m pip install --no-cache-dir uv==0.10.4\n"
+            "WORKDIR /opt/qualification\nCOPY pyproject.toml uv.lock ./\n"
+            "RUN uv sync --locked --group dev --python 3.12 --no-python-downloads\n"
+            'ENV PATH="/opt/qualification/.venv/bin:${PATH}"\n'
+            "ENV PYTHONDONTWRITEBYTECODE=1\nWORKDIR /work\n")
+        self.docker("build", "--tag", self.image, str(context), timeout=600)
+        self.summary["images"] = {name: self.inspect(name)["Id"] for name in (*IMAGES, self.image)}
+        memory, disk = self.capacity()
+        self.summary["startup_available_bytes"] = memory
+        self.summary["startup_docker_free_bytes"] = disk
+        if self.docker("volume", "inspect", self.volume, check=False)[0] == 0:
+            raise Refused("volume_name_in_use")
+        self.docker("volume", "create", "--label", "foreman.qualification=" + self.prefix, self.volume)
+        self.create(self.pg, ["--network", "none", "--memory", "512m", "--cpus", "1",
+            "--mount", f"type=volume,source={self.volume},target=/var/lib/postgresql/data",
+            "-e", "POSTGRES_USER=b010_qual", "-e", "POSTGRES_PASSWORD=b010-disposable-only",
+            "-e", "POSTGRES_DB=foreman_test", "--pull=never", IMAGES[1],
+            "postgres", "-c", "listen_addresses=127.0.0.1"])
+        for attempt in range(30):
+            if self.docker("exec", self.pg, "pg_isready", "-U", "b010_qual", "-d", "foreman_test", check=False)[0] == 0:
+                break
+            time.sleep(1)
+        else:
+            raise Refused("postgres_not_ready")
+        volume_free = int(self.docker("exec", self.pg, "df", "-Pk", "/var/lib/postgresql/data")[1].splitlines()[-1].split()[3]) * 1024
+        if volume_free < 10 * GIB:
+            raise Refused("insufficient_volume_capacity")
+        self.summary["volume_free_bytes"] = volume_free
+        self.sql("CREATE EXTENSION vector;")
+        self.create(self.redis, ["--network", "container:" + self.pg, "--memory", "128m", "--cpus", "0.5",
+            "--tmpfs", "/data:rw,size=33554432", "--pull=never", IMAGES[2],
+            "redis-server", "--bind", "127.0.0.1", "--port", "6379", "--appendonly", "no"])
+        args = ["--network", "container:" + self.pg, "--memory", "2g", "--cpus", "2"]
+        fingerprint = hashlib.sha256()
+        for name in MOUNTS:
+            path = self.root / name
+            for file in sorted(path.rglob("*") if path.is_dir() else [path]):
+                if file.is_symlink():
+                    raise Refused("source_symlink")
+                if file.is_file():
+                    fingerprint.update(file.relative_to(self.root).as_posix().encode() + b"\0" + file.read_bytes())
+            args += ["--mount", f"type=bind,source={path},target=/work/{name},readonly"]
+        self.summary["mounted_source_sha256"] = fingerprint.hexdigest()
+        environment = {"ENVIRONMENT": "local", "SECRET_KEY": "b010-synthetic-test-only",
+            "DATABASE_URL": "postgresql+psycopg://b010_qual:b010-disposable-only@127.0.0.1:5432/foreman_test",
+            "LOCAL_REDIS_URL": "redis://127.0.0.1:6379", "B010_DISPOSABLE_REDIS": "1",
+            "DEMO_INTAKE_ENABLED": "false", "CHECKPOINT_AUTO_SETUP": "false",
+            "EMAIL_DELIVERY_MODE": "simulated", "LOG_LEVEL": "INFO"}
+        environment["TEST_DATABASE_URL"] = environment["DATABASE_URL"]
+        for key, value in environment.items():
+            args += ["-e", key + "=" + value]
+        self.create(self.runner, [*args, "--pull=never", self.image, "sleep", "infinity"])
+        pg = self.inspect(self.pg)
+        assert pg["HostConfig"]["NetworkMode"] == "none" and not pg["HostConfig"]["PortBindings"]
+        assert len(pg["Mounts"]) == 1 and pg["Mounts"][0]["Name"] == self.volume
+        assert not pg["HostConfig"].get("Tmpfs")
+        for name in (self.redis, self.runner):
+            data = self.inspect(name)
+            assert data["HostConfig"]["NetworkMode"] == "container:" + pg["Id"]
+            assert not data["HostConfig"]["PortBindings"]
+        mounts = self.inspect(self.runner)["Mounts"]
+        assert len(mounts) == len(MOUNTS)
+        assert {m["Destination"] for m in mounts} == {"/work/" + name for name in MOUNTS}
+        assert all(m["Type"] == "bind" and not m["RW"] for m in mounts)
+        pgid = self.sql("SELECT system_identifier FROM pg_control_system();").strip()
+        info = self.docker("exec", self.redis, "redis-cli", "INFO", "server")[1]
+        redisid = re.search(r"^run_id:([^\r\n]+)", info, re.M)[1]
+        result = self.python("PGID=" + repr(pgid) + "\nREDISID=" + repr(redisid) + "\n" + VERIFY)
+        self.summary["environment"] = json.loads(result)
+        self.docker("exec", self.runner, "python", "-B", "scripts/recover-interrupted.py",
+            "--host", "127.0.0.1", "--port", "5432", "--database", "foreman_test", "--apply",
+            "--workers-stopped", "--resources-stopped", "--maintenance-stopped", "checkpoint-bootstrap")
+        self.python("import asyncio\nfrom app.checkpointer.postgres_saver import require_checkpoint_schema\nasyncio.run(require_checkpoint_schema())")
+        self.save()
+
+    def interrupt(self, phase, proc):
+        self.python("import os, signal\nfrom pathlib import Path\np=Path('/tmp/" + phase + ".pid')\nos.kill(int(p.read_text()), signal.SIGINT)")
+        proc.wait(timeout=45)
+
+    def sql(self, query):
+        return self.docker("exec", self.pg, "psql", "-U", "b010_qual", "-d", "foreman_test",
+                           "-At", "-v", "ON_ERROR_STOP=1", "-c", query)[1]
+
+    def append(self, name, value):
+        with (self.public / name).open("a") as stream:
+            stream.write(json.dumps(value) + "\n")
+
+    def diagnostics(self):
+        # Aggregate counts only: no session IDs, queries, payloads or correlations.
+        row = self.sql("SELECT count(*), count(*) FILTER (WHERE wait_event_type='Lock'), "
+            "count(*) FILTER (WHERE state='idle in transaction') FROM pg_stat_activity WHERE datname='foreman_test';")
+        values = [int(value) for value in row.strip().split("|")]
+        self.append("diagnostics.jsonl", dict(zip(("sessions", "lock_waiters", "idle_transactions"), values)))
+
+    def phase(self, phase, limit):
+        self.summary["phase"] = phase
+        self.save()
+        print("B010 phase: " + phase, flush=True)
+        self.python("from pathlib import Path\nPath('/tmp/supervisor.py').write_text(" + repr(SUPERVISOR) + ")")
+        output = (self.private / (phase + "-exec.log")).open("wb")
+        proc = subprocess.Popen(["docker", "exec", self.runner, "python", "-B", "/tmp/supervisor.py", phase],
+                                stdout=output, stderr=subprocess.STDOUT)
+        started = last_progress = time.monotonic()
+        completed = 0
+        interrupted = False
+        monitor_failure = None
+        try:
+            while proc.poll() is None:
+                time.sleep(2)
+                if time.monotonic() - started < 30:
+                    continue
+                progress = json.loads(self.python("PHASE=" + repr(phase) + "\n" + PROGRESS))
+                if progress["completed"] > completed:
+                    completed, last_progress = progress["completed"], time.monotonic()
+                memory, disk = self.capacity(512 * 1024 ** 2, 2 * GIB)
+                db, wal = [int(value) for value in self.sql("SELECT pg_database_size('foreman_test'), COALESCE(sum(size),0)::bigint FROM pg_ls_waldir();").strip().split("|")]
+                usage = self.docker("stats", "--no-stream", "--format", "{{.MemPerc}}", *self.owned)[1]
+                percents = [float(value.rstrip("%")) for value in usage.split()]
+                self.append("resources.jsonl", {"phase": phase, "seconds": round(time.monotonic() - started),
+                    "completed": completed, "host_available_bytes": memory, "docker_free_bytes": disk,
+                    "database_bytes": db, "wal_bytes": wal, "container_memory_percent": percents})
+                print(f"B010 progress: {completed} cases completed", flush=True)
+                stalled = time.monotonic() - last_progress
+                if stalled >= 120:
+                    self.diagnostics()
+                if time.monotonic() - started > limit or stalled >= 240 or progress["bytes"] > 64 * 1024 ** 2:
+                    interrupted = True
+                    self.summary[phase + "_interrupted"] = True
+                    self.interrupt(phase, proc)
+                    break
+                # Sampling is bounded to approximately 30 seconds, including command time.
+                for _ in range(14):
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(2)
+            self.summary[phase + "_docker_exit"] = proc.wait(timeout=45)
+        except (Refused, subprocess.TimeoutExpired) as exc:
+            monitor_failure = exc
+            interrupted = True
+            self.summary[phase + "_interrupted"] = True
+            try:
+                self.interrupt(phase, proc)
+            except (Refused, subprocess.TimeoutExpired):
+                pass
+            self.summary[phase + "_docker_exit"] = proc.poll()
+        finally:
+            output.close()
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=10)
+        result = json.loads(self.python("from pathlib import Path\nprint(Path('/tmp/" + phase + ".result.json').read_text())"))
+        self.summary[phase + "_pytest_exit"] = result["pytest_exit"]
+        self.summary[phase + "_seconds"] = result["seconds"]
+        if phase == "collect":
+            text = self.python("from pathlib import Path\nprint(Path('/tmp/collect.log').read_text())")
+            match = re.search(r"(?:^|\n)(\d+) tests? collected", text)
+            if not match:
+                raise Refused("collection_count_unavailable")
+            self.summary["collection_count"] = int(match[1])
+        else:
+            self.summary["pytest_exit"] = result["pytest_exit"]
+            terminal = self.python("from pathlib import Path\nprint(Path('/tmp/full.log').read_text())")
+            selected = re.search(r"collected (\d+) items?", terminal)
+            deselected = re.search(r"\b(\d+) deselected\b", terminal)
+            self.summary["execution_collection_count"] = int(selected[1]) if selected else None
+            self.summary["deselected"] = int(deselected[1]) if deselected else 0
+            raw = self.python("from pathlib import Path\nprint(Path('/tmp/full.xml').read_text())")
+            safe, counts, coverage = sanitized_junit(raw)
+            (self.public / "junit.xml").write_text(safe)
+            self.summary["counts"], self.summary["integration_coverage"] = counts, coverage
+            self.summary["reported_cases"] = sum(counts[key] for key in ("passed", "failed", "errors", "skipped"))
+        self.save()
+        if monitor_failure is not None:
+            raise Refused("monitor_failed")
+        if interrupted or self.summary[phase + "_docker_exit"] or result["pytest_exit"]:
+            raise Refused("pytest_incomplete_or_failed")
+
+    def execute(self):
+        self.prepare()
+        self.phase("collect", 300)
+        self.phase("full", 1500)
+        counts = self.summary["counts"]
+        coverage = self.summary["integration_coverage"]
+        if (self.summary["reported_cases"] != self.summary["collection_count"]
+                or self.summary["execution_collection_count"] != self.summary["collection_count"]
+                or self.summary["deselected"] or counts["failed"]
+                or counts["errors"] or counts["skipped"] != counts["windows_skips"]
+                or any(not total or passed != total for total, passed in coverage.values())):
+            raise Refused("coverage_incomplete")
+        if hashlib.sha256((self.root / "uv.lock").read_bytes()).hexdigest() != LOCK_SHA256:
+            raise Refused("lock_mismatch")
+        if self.run(["git", "status", "--porcelain", "--untracked-files=all"])[1].strip():
+            raise Refused("checkout_mutated")
+        self.summary["status"] = "passed"
+
+    def close(self):
+        ok = True
+        for name in reversed(self.owned):
+            try:
+                data = self.inspect(name)
+                if data["Config"]["Labels"].get("foreman.qualification") != self.prefix:
+                    raise Refused("cleanup_ownership_mismatch")
+                self.docker("stop", "--time", "10", name, timeout=30)
+            except (Refused, KeyError):
+                ok = False
+        self.summary["cleanup_ok"] = ok
+        if not ok:
+            self.summary["status"] = "incomplete"
+        self.save()
+        # No volume/image deletion or pruning; hosted VM disposal ends their lifetime.
+
+
+def self_check():
+    ast.parse(SUPERVISOR)
+    ast.parse("PHASE='full'\n" + PROGRESS)
+    ast.parse("PGID='synthetic'\nREDISID='synthetic'\n" + VERIFY)
+    raw = '<testsuite><properties><property value="PRIVATE"/></properties><testcase name="PRIVATE" classname="PRIVATE" time="1"><failure message="PRIVATE">PRIVATE</failure><system-out>PRIVATE</system-out></testcase><testcase time="0"/></testsuite>'
+    safe, counts, coverage = sanitized_junit(raw)
+    assert "PRIVATE" not in safe and "system-out" not in safe and "properties" not in safe
+    assert counts["failed"] == 1 and counts["passed"] == 1 and not any(map(any, coverage.values()))
+    assert ET.fromstring(safe).get("tests") == "2"
+    fixture = ('<testsuite><testcase classname="tests.integration.test_demo_intake_redis" time="0"/>'
+               '<testcase time="0"><skipped message="Windows Job Object runtime test"/></testcase></testsuite>')
+    _, counts, coverage = sanitized_junit(fixture)
+    assert counts["windows_skips"] == 1 and coverage["test_demo_intake_redis"] == [1, 1]
+    try:
+        sanitized_junit('<testsuite><testcase time="nan"/></testsuite>')
+    except Refused:
+        pass
+    else:
+        raise AssertionError("Non-finite JUnit duration accepted")
+    print("B010 helper self-check passed; no services or tests started")
+
+
+def main():
+    if sys.argv[1:] == ["--self-check"]:
+        self_check()
+        return 0
+    if (sys.argv[1:] or sys.platform != "linux" or os.environ.get("GITHUB_ACTIONS") != "true"
+            or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+            or os.environ.get("GITHUB_REPOSITORY") != REPOSITORY
+            or os.environ.get("GITHUB_REF") != BRANCH
+            or not re.fullmatch(r"[0-9a-f]{40}", os.environ.get("GITHUB_SHA", ""))):
+        print("B010 refused: requires the approved hosted branch")
+        return 2
+    try:
+        qualification = Qualification()
+    except Exception:
+        print("B010 refused: evidence initialization failed")
+        return 2
+    def terminate(signum, frame):
+        raise Refused("job_interrupted")
+    signal.signal(signal.SIGTERM, terminate)
+    signal.signal(signal.SIGINT, terminate)
+    try:
+        qualification.execute()
+    except Refused as exc:
+        qualification.summary["reason"] = str(exc)
+    except Exception:
+        qualification.summary["reason"] = "qualification_internal_error"
+    finally:
+        qualification.close()
+    passed = qualification.summary["status"] == "passed"
+    print("B010 result: " + ("passed" if passed else "incomplete_or_failed"))
+    return 0 if passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

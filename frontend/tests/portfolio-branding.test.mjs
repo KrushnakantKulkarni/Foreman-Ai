@@ -25,6 +25,7 @@ function loadComponent(relPath, extraImports = {}) {
     './IndustrialLanding.css': {},
     './demos': { PROJECT_DEMOS },
     './builderProfile': { BUILDER_PROFILE, confirmedProfileLinks },
+    './DemoRequestForm': { __esModule: true, default: () => jsx.jsx('form', { 'aria-label': 'Request a demo', children: 'Request Demo' }) },
     'react-router-dom': { Link: ({ to, children, ...rest }) => ({ type: 'router-link', props: { to, children, ...rest } }) },
     ...extraImports,
   }
@@ -151,6 +152,7 @@ test('portfolio closing CTA and footer preserve isolated public behavior and def
   assert.match(portfolioText, /Real governed execution runs only on the private platform/)
   assert.match(portfolioText, /approved testers should use the private application link/i)
   const ctaLink = collectNodes(portfolioCta).find((n) => n.type === 'a')
+  assert.equal(collectNodes(portfolioCta).filter(n => n.type === 'form').length, 1)
   assert.equal(ctaLink?.props.href, BUILDER_PROFILE.requestDemoHref)
 
   const defaultCta = ClosingCTA({ portfolioMode: false })

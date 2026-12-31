@@ -6,6 +6,41 @@ from app.core.config import Settings, settings
 from app.tools.audit import initialize_audit
 
 
+@pytest.fixture
+def intake_options(monkeypatch):
+    for name in ("DEMO_INTAKE_ENABLED", "DEMO_INTAKE_RELAY_SECRET", "LOCAL_REDIS_URL",
+                 "UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    return dict(_env_file=None, SECRET_KEY="synthetic-test-key", local_redis_url=None)
+
+
+def test_demo_intake_defaults(intake_options):
+    config = Settings(**intake_options)
+    assert config.demo_intake_enabled is False
+    assert config.demo_intake_relay_secret is None
+    assert config.email_delivery_mode == "simulated"
+    assert config.audit_enabled is False
+
+
+def test_demo_intake_enabled_and_secret_privacy(intake_options, monkeypatch):
+    value = "synthetic-relay-test-only-" + "a" * 40
+    monkeypatch.setenv("DEMO_INTAKE_ENABLED", "true")
+    monkeypatch.setenv("DEMO_INTAKE_RELAY_SECRET", value)
+    config = Settings(**intake_options)
+    assert config.demo_intake_enabled
+    assert config.demo_intake_relay_secret.get_secret_value() == value
+    assert value not in str(config) and value not in repr(config)
+
+
+@pytest.mark.parametrize("value", [None, "", "x" * 42, "x" * 257,
+                                        "x" * 43 + " ", "x" * 43 + "\n", "é" * 43])
+def test_demo_intake_invalid_enabled_secret(intake_options, value):
+    with pytest.raises(ValidationError) as captured:
+        Settings(**intake_options, demo_intake_enabled=True, demo_intake_relay_secret=value)
+    if value:
+        assert value not in str(captured.value)
+
+
 @pytest.mark.parametrize("key", [
     "", "  ", " leading", "trailing ", "bad\x00key", "bad\nkey",
     '{"kty":"oct","k":"abc"}', '{"keys":[]}', '{"kid":"value"}', '["other"]',

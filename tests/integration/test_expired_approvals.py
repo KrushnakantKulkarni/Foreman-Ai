@@ -57,7 +57,7 @@ async def _interrupted_pg_thread(db_session, monkeypatch, *, demo_expired=False,
         usage=Usage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
     )
     monkeypatch.setattr(settings, "llm_provider", "anthropic")
-    monkeypatch.setattr(settings, "checkpoint_auto_setup", True)
+    monkeypatch.setattr(settings, "checkpoint_auto_setup", False)
     cp = get_checkpointer()
     await cp.setup()
     try:
@@ -452,6 +452,11 @@ async def test_mixed_expired_batch_resolution_and_atomicity(db_session, setup_an
         "status": "idle",
         "run_id": str(run_id),
         "approval_decision": False,
+        "email_deliveries": [{
+            "approval_id": str(unexpired_id),
+            "delivery_mode": "simulated",
+            "delivery_outcome": "rejected",
+        }],
     }
     audit_spy.assert_not_awaited()
 
