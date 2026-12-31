@@ -279,17 +279,26 @@ async def test_embedding_recovery_preserves_vectors_attempts_and_exposure(client
 @pytest.mark.parametrize("held", [False, True])
 async def test_shutdown_reports_real_connection_ownership(held):
     connection = None
+    driver = None
     try:
         if held:
             with pytest.raises(RuntimeError, match="Shutdown incomplete"):
                 async with lifespan(app):
                     connection = await engine.connect()
+                    driver = (await connection.get_raw_connection()).driver_connection
                     await connection.execute(text("SELECT 1"))
         else:
             async with lifespan(app):
                 connection = await engine.connect()
+                driver = (await connection.get_raw_connection()).driver_connection
                 await connection.execute(text("SELECT 1"))
                 await connection.close()
     finally:
         if connection is not None:
-            await connection.close()
+            try:
+                if not connection.closed:
+                    await connection.invalidate()
+            finally:
+                await connection.close()
+        if driver is not None:
+            assert driver.closed
