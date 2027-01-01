@@ -1,12 +1,5 @@
-import { Database, ExternalLink, PlayCircle, Workflow } from 'lucide-react'
-import { PROJECT_DEMOS, type DemoIconKey } from './demos'
+import { PROJECT_DEMOS } from './demos'
 import './IndustrialLanding.css'
-
-function DemoIcon({ icon }: { icon: DemoIconKey }) {
-  if (icon === 'overview') return <PlayCircle size={32} strokeWidth={1.5} aria-hidden="true" />
-  if (icon === 'execution') return <Workflow size={32} strokeWidth={1.5} aria-hidden="true" />
-  return <Database size={32} strokeWidth={1.5} aria-hidden="true" />
-}
 
 function DemosSection() {
   return (
@@ -16,56 +9,40 @@ function DemosSection() {
           <p className="industrial-eyebrow">05 / project demonstrations</p>
           <h2 id="demos-heading">See Foreman in action.</h2>
         </div>
-        <p>Browser simulations above illustrate the flow locally. Upcoming recordings show verified backend execution — no autoplay or tracking embeds.</p>
+        <p>Browser simulations above illustrate the flow locally. These recordings show verified backend execution. Press play to watch with audio and English captions.</p>
       </div>
       <div className="demos-grid">
-        {PROJECT_DEMOS.map((demo) => {
-          const published = Boolean(demo.videoUrl)
-          return (
-            <article className="demo-card industrial-panel" key={demo.id}>
-              <div className="demo-card__media" aria-hidden={demo.thumbnailUrl ? undefined : true}>
-                {demo.thumbnailUrl ? (
-                  <img src={demo.thumbnailUrl} alt={`${demo.title} video thumbnail`} loading="lazy" />
-                ) : (
-                  <span className="demo-card__icon">
-                    <DemoIcon icon={demo.icon} />
-                  </span>
-                )}
+        {PROJECT_DEMOS.map((demo) => (
+          <article className="demo-card industrial-panel" key={demo.id}>
+            <div className="demo-card__media">
+              <video
+                controls
+                playsInline
+                preload="none"
+                poster={demo.thumbnailUrl}
+                src={demo.videoUrl}
+                aria-labelledby={`demo-${demo.id}-title`}
+                aria-describedby={`demo-${demo.id}-description`}
+                width={1920}
+                height={1080}
+              >
+                <track kind="captions" src={demo.transcriptUrl} srcLang="en" label="English" default />
+                Your browser does not support video playback. Use the video link below.
+              </video>
+            </div>
+            <div className="demo-card__body">
+              <h3 id={`demo-${demo.id}-title`}>{demo.title}</h3>
+              <p id={`demo-${demo.id}-description`} className="demo-card__desc">{demo.description}</p>
+              <div className="demo-card__meta">
+                <span className="demo-card__duration" aria-label={`Duration: ${demo.duration}`}>{demo.duration}</span>
               </div>
-              <div className="demo-card__body">
-                <h3>{demo.title}</h3>
-                <p className="demo-card__desc">{demo.description}</p>
-                <div className="demo-card__meta">
-                  <span className="demo-card__duration">{demo.duration}</span>
-                  {!published && <span className="demo-card__badge">Upcoming</span>}
-                </div>
-                {published && demo.videoUrl && (
-                  <div className="demo-card__actions">
-                    <a
-                      className="builder-link"
-                      href={demo.videoUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >
-                      <ExternalLink size={14} strokeWidth={1.75} aria-hidden="true" />
-                      Watch video
-                    </a>
-                    {demo.transcriptUrl && (
-                      <a
-                        className="builder-link"
-                        href={demo.transcriptUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                      >
-                        Captions / transcript
-                      </a>
-                    )}
-                  </div>
-                )}
+              <div className="demo-card__actions">
+                <a className="builder-link" href={demo.videoUrl}>Open video<span className="portfolio-demo-form__sr">: {demo.title}</span></a>
+                <a className="builder-link" href={demo.transcriptUrl}>English captions<span className="portfolio-demo-form__sr">: {demo.title}</span></a>
               </div>
-            </article>
-          )
-        })}
+            </div>
+          </article>
+        ))}
       </div>
     </section>
   )

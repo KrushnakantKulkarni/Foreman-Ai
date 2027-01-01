@@ -1,4 +1,5 @@
 import { Code2, FileDown, Globe, Mail } from 'lucide-react'
+import builderPortrait from '../../assets/profile/krushnakant-kulkarni.webp'
 import { BUILDER_PROFILE, confirmedProfileLinks, type ProfileLinkKey } from './builderProfile'
 import './IndustrialLanding.css'
 
@@ -34,7 +35,7 @@ function BuilderSection() {
     <section id="builder" className="industrial-container industrial-section industrial-section--builder" aria-labelledby="builder-heading">
       <div className="builder-panel industrial-panel">
         <div className="builder-profile">
-          <div className="builder-monogram" aria-hidden="true">{BUILDER_PROFILE.initials}</div>
+          <img className="builder-monogram" src={builderPortrait} alt="Krushnakant Kulkarni" width={256} height={256} loading="lazy" decoding="async" />
           <div className="builder-copy">
             <p className="industrial-eyebrow builder-eyebrow">06 / meet the builder</p>
             <div className="builder-heading-row">

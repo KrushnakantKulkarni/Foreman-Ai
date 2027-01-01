@@ -1,5 +1,23 @@
 # React + TypeScript + Vite
 
+## Approved demonstration media
+
+Before building a local release, stage the three approved recordings:
+
+```powershell
+node scripts/prepare-demo-media.mjs E:/Ai_Stuff/Foreman-AI-Media
+npm.cmd run build:portfolio
+```
+
+Staging verifies each MP4's approved size and SHA-256 before copying it to
+`public/assets/demos/`. MP4s are Git-ignored; do not add them to Git. Approved
+JPEG posters and converted English WebVTT captions are tracked alongside them.
+The public build copies these assets for same-origin static delivery. A fresh
+checkout needs this explicit staging step; the build does not fetch media.
+The existing preview allowlist serves `/assets/`, including these recordings.
+Package the public output with the qualified relay and hosting configuration;
+do not deploy the static folder alone, which omits the demo-request relay.
+
 This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
 
 Currently, two official plugins are available:

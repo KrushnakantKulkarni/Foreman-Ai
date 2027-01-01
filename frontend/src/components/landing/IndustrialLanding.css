@@ -571,11 +571,16 @@
   border-bottom: var(--border-width) solid var(--color-border);
   color: var(--color-accent);
 }
-.demo-card__media img {
+.demo-card__media img,
+.demo-card__media video {
   display: block;
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
+}
+.demo-card__media video:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: -2px;
 }
 .demo-card__icon {
   display: inline-flex;
@@ -659,6 +664,8 @@
   min-width: 0;
 }
 .builder-monogram {
+  object-fit: cover;
+  object-position: center;
   flex: 0 0 3.75rem;
   width: 3.75rem;
   height: 3.75rem;

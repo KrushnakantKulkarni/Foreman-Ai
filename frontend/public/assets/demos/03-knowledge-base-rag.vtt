@@ -1,0 +1,218 @@
+WEBVTT
+
+1
+00:00:00.220 --> 00:00:04.810
+A convincing AI answer is useful only if you can understand what supports it.
+
+2
+00:00:04.970 --> 00:00:12.660
+Foreman AI connects document processing, permission-aware search and source-linked responses through retrieval-augmented generation, or RAG.
+
+3
+00:00:12.820 --> 00:00:17.840
+Let's follow a document into the knowledge base, then follow a question back to the evidence.
+
+4
+00:00:18.440 --> 00:00:20.830
+The architecture has two connected paths.
+
+5
+00:00:20.990 --> 00:00:24.320
+Ingestion extracts text and stores owned document chunks.
+
+6
+00:00:24.480 --> 00:00:27.740
+A separate embedding operation makes those chunks searchable.
+
+7
+00:00:27.900 --> 00:00:34.600
+Retrieval then embeds a query, searches PostgreSQL with pgvector, and supplies selected passages to a model.
+
+8
+00:00:34.760 --> 00:00:43.020
+FastAPI manages access, LangGraph coordinates agent execution, and PostgreSQL also holds application records and checkpoints.
+
+9
+00:00:43.620 --> 00:00:46.200
+Upload starts with an authenticated request.
+
+10
+00:00:46.360 --> 00:00:51.860
+Foreman checks demo access and available upload capacity, then accepts one multipart file.
+
+11
+00:00:52.020 --> 00:00:55.570
+Supported formats are PDF, plain text and Markdown.
+
+12
+00:00:55.730 --> 00:01:00.860
+Validation bounds request size, file size, filenames and document content.
+
+13
+00:01:01.020 --> 00:01:03.460
+A file can be at most five mebibytes.
+
+14
+00:01:03.620 --> 00:01:07.150
+Parsed uploads are also subject to a per-user document quota.
+
+15
+00:01:07.750 --> 00:01:10.300
+Text files are decoded as UTF-8.
+
+16
+00:01:10.460 --> 00:01:17.450
+PDFs are parsed in a supervised subprocess with resource and time limits, preserving page numbers where text is available.
+
+17
+00:01:17.610 --> 00:01:20.930
+Encrypted, empty or invalid PDFs are rejected.
+
+18
+00:01:21.090 --> 00:01:25.570
+Extraction is bounded to one hundred pages and five hundred thousand characters.
+
+19
+00:01:25.730 --> 00:01:31.590
+This path extracts embedded text; it does not perform optical character recognition on scanned images.
+
+20
+00:01:32.190 --> 00:01:39.400
+Foreman divides extracted text into overlapping character windows: up to one thousand characters, advancing by eight hundred.
+
+21
+00:01:39.560 --> 00:01:45.530
+That creates two hundred characters of overlap between full neighboring chunks, helping preserve nearby context.
+
+22
+00:01:45.690 --> 00:01:48.900
+PDF chunks stay within their extracted page segments.
+
+23
+00:01:49.060 --> 00:01:56.390
+Each chunk retains its index, optional page number and upload identity, and is stored under the authenticated user's ownership.
+
+24
+00:01:56.990 --> 00:02:00.220
+Uploading leaves a document parsed, not yet indexed.
+
+25
+00:02:00.380 --> 00:02:08.150
+The separate embedding request checks ownership and processing state before sending bounded batches to OpenAI's text-embedding-three-small model.
+
+26
+00:02:08.310 --> 00:02:11.790
+It produces fifteen-hundred-and-thirty-six-dimensional vectors.
+
+27
+00:02:11.950 --> 00:02:18.980
+Foreman validates the responses, stores vectors alongside the chunks, records the embedding model and marks the upload ready.
+
+28
+00:02:19.140 --> 00:02:23.800
+Paid embedding requests reserve budget before dispatch and account for returned usage.
+
+29
+00:02:24.400 --> 00:02:27.230
+Tenant separation here is based on user ownership.
+
+30
+00:02:27.390 --> 00:02:37.320
+Upload APIs and chunk retrieval scope access to the authenticated user, and a composite database relationship links an uploaded chunk to an upload belonging to that same user.
+
+31
+00:02:37.480 --> 00:02:40.240
+Similarity search filters eligible owned rows.
+
+32
+00:02:40.400 --> 00:02:46.240
+Another user's document does not become accessible simply because its content resembles the question.
+
+33
+00:02:46.840 --> 00:02:51.990
+For a question, Foreman authenticates the thread invocation and loads the agent's permissions.
+
+34
+00:02:52.150 --> 00:02:56.830
+If knowledge search is allowed, Anthropic can propose the registered retrieval tool.
+
+35
+00:02:56.990 --> 00:03:00.670
+The backend validates the proposal and its query before execution.
+
+36
+00:03:00.830 --> 00:03:08.460
+The retrieval handler embeds that search query with the same OpenAI model, placing the question and stored chunks in a compatible vector space.
+
+37
+00:03:09.060 --> 00:03:12.510
+Pgvector ranks eligible chunks by cosine similarity.
+
+38
+00:03:12.670 --> 00:03:17.980
+The live agent path requests up to five matches with a minimum similarity of zero point three.
+
+39
+00:03:18.140 --> 00:03:21.990
+Uploaded documents must be ready and use the expected embedding model.
+
+40
+00:03:22.150 --> 00:03:24.590
+Results include text and source metadata.
+
+41
+00:03:24.750 --> 00:03:31.610
+Before synthesis, each passage is bounded to one thousand characters, limiting the context supplied to the answering model.
+
+42
+00:03:32.210 --> 00:03:37.320
+LangGraph correlates the retrieval result with its tool proposal, then enters synthesis.
+
+43
+00:03:37.480 --> 00:03:41.800
+The model receives the question and labeled evidence, with tools disabled.
+
+44
+00:03:41.960 --> 00:03:46.070
+Instructions treat retrieved text as untrusted data rather than commands.
+
+45
+00:03:46.230 --> 00:03:51.980
+If no passages qualify, Foreman returns an insufficient-evidence message without another synthesis call.
+
+46
+00:03:52.140 --> 00:03:55.620
+Otherwise, the response must cite the supplied source markers.
+
+47
+00:03:56.220 --> 00:04:03.280
+Foreman validates citation markers against the sources actually retrieved, rejecting missing, malformed or unmatched references.
+
+48
+00:04:03.440 --> 00:04:09.930
+The API returns cited-source metadata, including filename, chunk identity and page number when available.
+
+49
+00:04:10.090 --> 00:04:13.730
+This validates reference identity, not every factual claim.
+
+50
+00:04:13.890 --> 00:04:20.590
+Retrieval can miss useful material, extraction can omit information, and a model can still misinterpret a passage.
+
+51
+00:04:20.750 --> 00:04:23.140
+Users should inspect the supporting source.
+
+52
+00:04:23.740 --> 00:04:30.370
+Foreman's RAG workflow connects bounded ingestion, explicit indexing, owned retrieval and source-linked synthesis.
+
+53
+00:04:30.530 --> 00:04:37.720
+It gives users a practical way to examine where an answer came from, while keeping access controls and model limitations visible.
+
+54
+00:04:37.880 --> 00:04:42.920
+That makes the knowledge base useful, inspectable and easier to evaluate responsibly.
+

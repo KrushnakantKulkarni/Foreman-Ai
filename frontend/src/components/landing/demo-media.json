@@ -1,0 +1,62 @@
+[
+  {
+    "filename": "01-foreman-ai-walkthrough-v2.mp4",
+    "bytes": 34785921,
+    "sha256": "b8fe2b7e2eba566e0249a83b4e39a571adc12afa59b359de7fa7e103769cc50a",
+    "durationSeconds": 449.9,
+    "streams": [
+      {
+        "codec_type": "video",
+        "codec_name": "h264",
+        "width": 1920,
+        "height": 1080
+      },
+      {
+        "codec_type": "audio",
+        "codec_name": "aac",
+        "sample_rate": "48000",
+        "channels": 2
+      }
+    ]
+  },
+  {
+    "filename": "02-governed-execution.mp4",
+    "bytes": 22972599,
+    "sha256": "1dc105c934a037169970f8bfa8d1a4acb944a0ff793ccc475432a363c4b910d7",
+    "durationSeconds": 285.5,
+    "streams": [
+      {
+        "codec_type": "video",
+        "codec_name": "h264",
+        "width": 1920,
+        "height": 1080
+      },
+      {
+        "codec_type": "audio",
+        "codec_name": "aac",
+        "sample_rate": "48000",
+        "channels": 2
+      }
+    ]
+  },
+  {
+    "filename": "03-knowledge-base-rag.mp4",
+    "bytes": 21182603,
+    "sha256": "583c17c4b7a7b400f31c1eaa22c4aea9b1efb6eee9b2a354448a920e3ae250d5",
+    "durationSeconds": 285.3,
+    "streams": [
+      {
+        "codec_type": "video",
+        "codec_name": "h264",
+        "width": 1920,
+        "height": 1080
+      },
+      {
+        "codec_type": "audio",
+        "codec_name": "aac",
+        "sample_rate": "48000",
+        "channels": 2
+      }
+    ]
+  }
+]

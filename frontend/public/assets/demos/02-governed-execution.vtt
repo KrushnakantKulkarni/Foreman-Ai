@@ -1,0 +1,218 @@
+WEBVTT
+
+1
+00:00:00.220 --> 00:00:04.280
+An AI assistant can propose an action in a fraction of a second.
+
+2
+00:00:04.440 --> 00:00:07.370
+But who decides whether that action is allowed to happen?
+
+3
+00:00:07.530 --> 00:00:18.350
+Foreman AI answers that question through governed execution: a backend-controlled lifecycle that connects identity, permissions, human approval, spending controls and recorded outcomes.
+
+4
+00:00:18.950 --> 00:00:23.190
+The lifecycle begins when an authenticated user invokes a conversation thread.
+
+5
+00:00:23.350 --> 00:00:30.190
+FastAPI validates the request, verifies the access token, and resolves the thread under that user's ownership.
+
+6
+00:00:30.350 --> 00:00:37.630
+Demo-access checks, rate limits, an invocation switch and a Redis concurrency lease determine whether new work can proceed.
+
+7
+00:00:37.790 --> 00:00:41.690
+The backend also checks resource capacity before entering execution.
+
+8
+00:00:42.290 --> 00:00:45.710
+Foreman loads the owned agent's instructions and allowed tools.
+
+9
+00:00:45.870 --> 00:00:52.060
+It checks that the configured provider supports those tools, then acquires the thread for a uniquely identified run.
+
+10
+00:00:52.220 --> 00:00:57.300
+LangGraph coordinates the agent, tool, approval and retrieval-synthesis paths.
+
+11
+00:00:57.460 --> 00:01:02.830
+The supported tool-enabled flow uses Anthropic; knowledge-base embeddings use OpenAI.
+
+12
+00:01:02.990 --> 00:01:06.810
+Provider requests are subject to financial admission before dispatch.
+
+13
+00:01:07.410 --> 00:01:10.940
+The model returns either an answer or a structured tool proposal.
+
+14
+00:01:11.100 --> 00:01:13.720
+A proposal is data the server must validate.
+
+15
+00:01:13.880 --> 00:01:20.070
+Foreman checks tool-call identities, argument shapes, registry membership and the agent's allowlist.
+
+16
+00:01:20.230 --> 00:01:24.000
+A permitted knowledge-base search can enter the ordinary tool executor.
+
+17
+00:01:24.160 --> 00:01:30.650
+The registry marks email as sensitive, and that executor refuses sensitive tools without the separate approval path.
+
+18
+00:01:31.250 --> 00:01:34.960
+For a sensitive proposal, LangGraph interrupts execution.
+
+19
+00:01:35.120 --> 00:01:38.450
+Its PostgreSQL checkpointer preserves the paused graph state.
+
+20
+00:01:38.610 --> 00:01:44.410
+Foreman separately persists the proposed tool call and pending approval, tied to the user, thread and run.
+
+21
+00:01:44.570 --> 00:01:47.250
+The response reports that approval is required.
+
+22
+00:01:47.410 --> 00:01:50.740
+The person can inspect the recipient, subject and body.
+
+23
+00:01:50.900 --> 00:01:54.120
+At this point, the email handler has not executed.
+
+24
+00:01:54.720 --> 00:01:57.950
+Approval arrives through an authenticated resume request.
+
+25
+00:01:58.110 --> 00:02:05.060
+Foreman rechecks ownership, the current run, checkpoint, pending approvals, expiry and current tool permissions.
+
+26
+00:02:05.220 --> 00:02:11.350
+An affirmative decision is persisted, and an atomic execution claim is committed before the handler runs.
+
+27
+00:02:11.510 --> 00:02:16.710
+The trusted backend then invokes the authorized handler and resumes the graph with the decision.
+
+28
+00:02:16.870 --> 00:02:20.130
+Approval and execution remain distinct recorded steps.
+
+29
+00:02:20.730 --> 00:02:27.010
+A rejection follows the same ownership and run-validation boundary, but never enters the handler-execution branch.
+
+30
+00:02:27.170 --> 00:02:34.010
+Foreman records the rejection, resumes the interrupted graph with a negative decision, and persists the rejected outcome.
+
+31
+00:02:34.170 --> 00:02:37.830
+Expired or conflicting approvals cannot authorize execution.
+
+32
+00:02:37.990 --> 00:02:41.410
+Human review therefore changes what the backend is permitted to do.
+
+33
+00:02:42.010 --> 00:02:44.200
+Retries need their own safeguards.
+
+34
+00:02:44.360 --> 00:02:51.130
+With an idempotency key, a matching completed request returns its stored response; a changed payload conflicts.
+
+35
+00:02:51.290 --> 00:02:57.790
+Thread locking, run checks and execution claims prevent competing continuations from repeating an approved action.
+
+36
+00:02:57.950 --> 00:03:02.930
+If execution becomes uncertain, Foreman preserves that uncertainty for reconciliation.
+
+37
+00:03:03.090 --> 00:03:07.470
+These controls do not guarantee exactly-once effects across external systems.
+
+38
+00:03:08.070 --> 00:03:13.840
+Financial governance surrounds paid model calls, including retrieval embeddings and answer synthesis.
+
+39
+00:03:14.000 --> 00:03:19.770
+Before dispatch, PostgreSQL reserves estimated exposure against account and platform daily limits.
+
+40
+00:03:19.930 --> 00:03:24.590
+Known usage settles against that reservation; uncertain exposure remains retained.
+
+41
+00:03:24.750 --> 00:03:27.720
+A cost overrun can disable further paid admission.
+
+42
+00:03:27.880 --> 00:03:33.530
+Separate usage logs support reporting, but the reservation ledger enforces the financial boundary.
+
+43
+00:03:34.130 --> 00:03:39.320
+When auditing is enabled, authorized tool execution is wrapped in a RootSign session.
+
+44
+00:03:39.480 --> 00:03:46.390
+The integration records sanitized correlation identifiers and completion evidence, with action hashes and a session seal.
+
+45
+00:03:46.550 --> 00:03:50.550
+Raw email content and retrieved passages stay outside the traced payload.
+
+46
+00:03:50.710 --> 00:03:55.080
+Foreman owns authorization; RootSign provides tamper-evident evidence.
+
+47
+00:03:55.240 --> 00:03:59.300
+An audit failure after execution must not trigger an automatic repeat.
+
+48
+00:03:59.900 --> 00:04:07.140
+In the demonstration flow, email execution is simulated: it produces a recorded result without contacting an email service.
+
+49
+00:04:07.300 --> 00:04:12.980
+A separate controlled sandbox-delivery path has additional recipient, quota and auditing requirements.
+
+50
+00:04:13.140 --> 00:04:15.380
+This walkthrough makes no delivery claim.
+
+51
+00:04:15.540 --> 00:04:24.450
+Foreman persists the tool result and execution outcome; the resume response reports the decision and delivery mode rather than generating another chat answer.
+
+52
+00:04:25.050 --> 00:04:30.360
+For an ordinary answer, Foreman returns the assistant response and persists the completed run.
+
+53
+00:04:30.520 --> 00:04:34.520
+For sensitive work, it preserves the approval and execution evidence.
+
+54
+00:04:34.680 --> 00:04:43.080
+The result is a clear engineering boundary: model proposals become actions only through backend-controlled authorization, with outcomes available for review.
+

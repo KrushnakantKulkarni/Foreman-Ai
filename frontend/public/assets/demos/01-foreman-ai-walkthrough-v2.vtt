@@ -1,0 +1,318 @@
+WEBVTT
+
+1
+00:00:00.280 --> 00:00:03.620
+AI becomes more consequential when it can act on information.
+
+2
+00:00:03.840 --> 00:00:10.810
+A useful system must answer two questions: what evidence supports its response, and who authorized its next action?
+
+3
+00:00:11.030 --> 00:00:18.940
+Foreman AI brings those concerns together in a document-aware assistant with governed execution, human oversight and reviewable outcomes.
+
+4
+00:00:19.670 --> 00:00:26.380
+The product combines an authenticated workspace for agents, conversations and documents with a public project website.
+
+5
+00:00:26.600 --> 00:00:32.610
+The website's browser simulations explain the design; they are not backend executions or audit records.
+
+6
+00:00:32.830 --> 00:00:42.850
+Inside the application, users configure agents, manage owned knowledge, ask questions and review sensitive proposals, subject to access and invocation controls.
+
+7
+00:00:43.580 --> 00:00:45.320
+Here is how the components connect.
+
+8
+00:00:45.540 --> 00:00:47.840
+React and TypeScript provide the interface.
+
+9
+00:00:48.060 --> 00:00:53.820
+FastAPI exposes the application services, while LangGraph coordinates model and tool activity.
+
+10
+00:00:54.040 --> 00:00:59.040
+PostgreSQL stores application records, vectors, checkpoints and financial reservations.
+
+11
+00:00:59.260 --> 00:01:01.980
+Redis handles rate limits and execution leases.
+
+12
+00:01:02.200 --> 00:01:08.050
+Anthropic supports the implemented tool-proposal flow; OpenAI generates document and query embeddings.
+
+13
+00:01:08.780 --> 00:01:12.000
+Authentication establishes the caller before resource access.
+
+14
+00:01:12.220 --> 00:01:21.190
+Foreman uses short-lived bearer access tokens, secure refresh cookies and refresh-token rotation, with CSRF checks on refresh and logout routes.
+
+15
+00:01:21.410 --> 00:01:25.280
+Authorization then scopes agents, threads and documents to their owner.
+
+16
+00:01:25.500 --> 00:01:31.990
+A supplied resource identifier never substitutes for an ownership check, and foreign resources are treated as unavailable.
+
+17
+00:01:32.720 --> 00:01:39.450
+FastAPI's asynchronous routes await database operations and provider responses through asynchronous clients.
+
+18
+00:01:39.670 --> 00:01:46.700
+SQLAlchemy manages database sessions and transactions, while synchronous document preparation is moved off the event loop.
+
+19
+00:01:46.920 --> 00:01:49.950
+PDF extraction runs in a supervised subprocess.
+
+20
+00:01:50.170 --> 00:01:57.280
+Timeouts, bounded capacity and cleanup checks keep slow or uncertain work from being treated as safely completed.
+
+21
+00:01:58.010 --> 00:02:08.230
+When a user invokes an owned thread, the backend validates the request, checks admission, loads the agent's instructions and allowed tools, and acquires the thread for a run.
+
+22
+00:02:08.450 --> 00:02:10.680
+LangGraph then calls the configured model.
+
+23
+00:02:10.900 --> 00:02:18.290
+Its next edge depends on the result: a direct answer, an ordinary permitted tool, or a sensitive proposal requiring review.
+
+24
+00:02:19.020 --> 00:02:21.740
+The model proposes; the backend authorizes.
+
+25
+00:02:21.960 --> 00:02:27.810
+Foreman checks tool-call identities, argument shapes, registry membership and the agent's allowlist.
+
+26
+00:02:28.030 --> 00:02:32.880
+The ordinary executor can run authorized knowledge search, but refuses sensitive tools.
+
+27
+00:02:33.100 --> 00:02:43.790
+Registry entries alone do not establish working capabilities: the supported tool-enabled paths are knowledge-base search and email proposals, with provider compatibility checked server-side.
+
+28
+00:02:44.520 --> 00:02:49.470
+The human-in-the-loop path interrupts LangGraph for sensitive email, persisting a checkpoint.
+
+29
+00:02:49.690 --> 00:02:52.580
+Foreman separately stores the proposal and pending approval.
+
+30
+00:02:52.800 --> 00:02:56.660
+The user can inspect recipient, subject and body before deciding.
+
+31
+00:02:56.880 --> 00:03:03.600
+An authenticated approval request revalidates ownership, the run, checkpoint, expiry and current permissions.
+
+32
+00:03:03.820 --> 00:03:09.870
+The backend persists the decision and commits an execution claim before invoking the authorized handler.
+
+33
+00:03:10.600 --> 00:03:16.430
+Rejection records a negative decision and resumes the paused graph without calling the email handler.
+
+34
+00:03:16.650 --> 00:03:21.630
+In this walkthrough, approved email execution is simulated and contacts no email service.
+
+35
+00:03:21.850 --> 00:03:27.410
+A separate controlled sandbox-delivery path requires additional recipient, quota and auditing gates.
+
+36
+00:03:27.630 --> 00:03:32.610
+Its existence does not mean this demonstration sends email or proves production deliverability.
+
+37
+00:03:33.340 --> 00:03:37.100
+The knowledge workflow uses retrieval-augmented generation, or RAG.
+
+38
+00:03:37.320 --> 00:03:41.890
+It starts with an authenticated upload of a PDF, text or Markdown file.
+
+39
+00:03:42.110 --> 00:03:48.960
+Foreman validates file size, filenames and content, extracts usable text, and creates overlapping chunks.
+
+40
+00:03:49.180 --> 00:03:53.140
+Windows hold up to one thousand characters with an eight-hundred-character stride.
+
+41
+00:03:53.360 --> 00:03:55.940
+PDF page numbers are preserved where available.
+
+42
+00:03:56.160 --> 00:03:59.390
+Scanned-image recognition is not part of this extraction path.
+
+43
+00:04:00.120 --> 00:04:02.530
+Upload and indexing are separate operations.
+
+44
+00:04:02.750 --> 00:04:05.870
+A successful upload stores parsed chunks without vectors.
+
+45
+00:04:06.090 --> 00:04:13.720
+An explicit embedding request checks ownership and processing state, then sends bounded batches to OpenAI's text-embedding-three-small model.
+
+46
+00:04:13.940 --> 00:04:21.050
+Validated, fifteen-hundred-and-thirty-six-dimensional vectors are stored alongside the chunks, and the upload becomes ready.
+
+47
+00:04:21.270 --> 00:04:27.980
+SQLAlchemy persists these records; pgvector supplies PostgreSQL's vector type and similarity operations.
+
+48
+00:04:28.710 --> 00:04:32.990
+At question time, an allowed retrieval proposal reaches the backend search handler.
+
+49
+00:04:33.210 --> 00:04:39.720
+It embeds the proposed search query with the same model, then searches eligible chunks owned by the authenticated user.
+
+50
+00:04:39.940 --> 00:04:46.690
+The active path ranks cosine similarity, requires at least zero point three, and returns up to five matches.
+
+51
+00:04:46.910 --> 00:04:52.800
+Text and source metadata travel together; similarity never grants access to another user's documents.
+
+52
+00:04:53.530 --> 00:04:58.320
+LangGraph passes successful retrieval into a separate synthesis stage with tools disabled.
+
+53
+00:04:58.540 --> 00:05:05.130
+The model receives the question and bounded, labeled passages, treating evidence as data rather than instructions.
+
+54
+00:05:05.350 --> 00:05:08.490
+Empty retrieval returns an insufficient-evidence response.
+
+55
+00:05:08.710 --> 00:05:12.510
+Otherwise, Foreman validates source markers against retrieved metadata.
+
+56
+00:05:12.730 --> 00:05:18.980
+This checks citation identity, not factual correctness; users still need to inspect the supporting source.
+
+57
+00:05:19.710 --> 00:05:23.290
+Operational admission and financial admission solve different problems.
+
+58
+00:05:23.510 --> 00:05:26.890
+Redis rate limits and concurrency leases control incoming work.
+
+59
+00:05:27.110 --> 00:05:33.400
+Before each paid model request, a PostgreSQL ledger reserves exposure against account and platform daily budgets.
+
+60
+00:05:33.620 --> 00:05:36.970
+Known usage settles; uncertain exposure remains retained.
+
+61
+00:05:37.190 --> 00:05:39.680
+An overrun can disable further paid admission.
+
+62
+00:05:39.900 --> 00:05:43.720
+Separate usage logs support reporting rather than enforcing those limits.
+
+63
+00:05:44.450 --> 00:05:54.520
+Checkpoints preserve graph state, while approval records and execution claims preserve authorization evidence and prevent competing continuations from repeating an approved action.
+
+64
+00:05:54.740 --> 00:06:00.140
+Optional idempotency keys replay matching completed responses and reject conflicting payloads.
+
+65
+00:06:00.360 --> 00:06:03.060
+Interrupted execution can remain outcome unknown.
+
+66
+00:06:03.280 --> 00:06:12.250
+Recovery is operator-controlled, checks the exact target and shutdown conditions, and preserves evidence and unresolved exposure instead of blindly retrying.
+
+67
+00:06:12.980 --> 00:06:20.620
+When enabled, RootSign wraps authorized tool execution with sanitized correlation metadata, action records and a session seal.
+
+68
+00:06:20.840 --> 00:06:24.900
+Raw email content and retrieved passages are excluded from the traced payload.
+
+69
+00:06:25.120 --> 00:06:30.110
+Foreman remains the authorization authority; RootSign supplies tamper-evident evidence.
+
+70
+00:06:30.330 --> 00:06:36.150
+Audit failure after an action can require reconciliation, and a seal does not make storage tamper-proof.
+
+71
+00:06:36.880 --> 00:06:48.610
+Foreman's accepted standard Linux CI run collected eleven hundred and seventy-three tests: eleven hundred and sixty-three passed, with ten expected platform-specific skips and no failures or setup errors.
+
+72
+00:06:48.830 --> 00:06:52.300
+Migration smoke and genuine PostgreSQL and Redis coverage passed.
+
+73
+00:06:52.520 --> 00:06:54.460
+This qualifies the tested revision.
+
+74
+00:06:54.680 --> 00:07:00.690
+Production deployment remains controlled, with separate readiness, access, backup and release checks.
+
+75
+00:07:00.910 --> 00:07:04.630
+Successful CI does not automatically enable public execution.
+
+76
+00:07:05.360 --> 00:07:09.750
+Foreman AI was created by Krushnakant Kulkarni, Backend and GenAI Developer.
+
+77
+00:07:09.970 --> 00:07:17.400
+The project demonstrates how identity, evidence, permissions and operational controls can work together around an AI assistant.
+
+78
+00:07:17.620 --> 00:07:23.930
+Explore the public Foreman project website and GitHub repository to examine the design and implementation.
+
+79
+00:07:24.150 --> 00:07:25.290
+Thank you for watching.
+

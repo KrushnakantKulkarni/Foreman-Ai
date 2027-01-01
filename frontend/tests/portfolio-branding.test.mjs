@@ -23,6 +23,7 @@ function loadComponent(relPath, extraImports = {}) {
     'react/jsx-runtime': jsx,
     'lucide-react': iconStub,
     './IndustrialLanding.css': {},
+    '../../assets/profile/krushnakant-kulkarni.webp': { __esModule: true, default: '/assets/krushnakant-kulkarni.webp' },
     './demos': { PROJECT_DEMOS },
     './builderProfile': { BUILDER_PROFILE, confirmedProfileLinks },
     './DemoRequestForm': { __esModule: true, default: () => jsx.jsx('form', { 'aria-label': 'Request a demo', children: 'Request Demo' }) },
@@ -68,26 +69,41 @@ function collectText(node) {
   return ''
 }
 
-test('project demos define the three approved entries and non-playable upcoming state', () => {
-  assert.deepEqual(
-    PROJECT_DEMOS.map((d) => [d.title, d.duration, d.videoUrl]),
-    [
-      ['Project overview', '2–3 minutes', null],
-      ['Governed execution', '3–5 minutes', null],
-      ['Knowledge base & RAG', '3–5 minutes', null],
-    ],
-  )
-  const DemosSection = loadComponent('../src/components/landing/DemosSection.tsx')
-  const tree = DemosSection()
+test('project demos preserve order with approved recordings, posters and accessible playback', () => {
+  assert.deepEqual(PROJECT_DEMOS.map(d => [d.title, d.duration]), [
+    ['Project overview', '7:30'], ['Governed execution', '4:46'], ['Knowledge base & RAG', '4:45'],
+  ])
+  const tree = loadComponent('../src/components/landing/DemosSection.tsx')()
   const nodes = collectNodes(tree)
-  const text = collectText(tree)
-  assert.match(text, /See Foreman in action\./)
-  assert.match(text, /Browser simulations above illustrate the flow locally/)
-  assert.match(text, /verified backend execution/)
-  const articles = nodes.filter((n) => n.type === 'article')
-  assert.equal(articles.length, 3)
-  assert.equal(nodes.filter((n) => n.type === 'span' && n.props?.className === 'demo-card__badge' && n.props?.children === 'Upcoming').length, 3)
-  assert.equal(nodes.filter((n) => n.type === 'button' || n.type === 'iframe' || n.type === 'video' || n.type === 'a').length, 0)
+  assert.equal(nodes.filter(n => n.type === 'article').length, 3)
+  assert.doesNotMatch(collectText(tree), /Upcoming/)
+  assert.match(collectText(tree), /verified backend execution/)
+  const players = nodes.filter(n => n.type === 'video')
+  assert.equal(players.length, 3)
+  players.forEach((player, i) => {
+    const demo = PROJECT_DEMOS[i]
+    assert.equal(player.props.src, demo.videoUrl)
+    assert.equal(player.props.poster, demo.thumbnailUrl)
+    assert.equal(player.props.controls, true)
+    assert.equal(player.props.playsInline, true)
+    assert.equal(player.props.preload, 'none')
+    assert.ok(!player.props.autoPlay)
+    assert.ok(!player.props.muted)
+    assert.equal(player.props['aria-labelledby'], `demo-${demo.id}-title`)
+    const track = collectNodes(player).find(n => n.type === 'track')
+    assert.equal(track.props.src, demo.transcriptUrl)
+    assert.equal(track.props.kind, 'captions')
+    assert.equal(track.props.srcLang, 'en')
+    assert.equal(track.props.default, true)
+    for (const url of [demo.thumbnailUrl, demo.transcriptUrl]) {
+      const asset = readFileSync(new URL('../public' + url, import.meta.url))
+      assert.ok(asset.length > 0)
+      if (url.endsWith('.vtt')) assert.match(asset.toString('utf8'), /^WEBVTT\n/)
+    }
+    const links = nodes.filter(n => n.type === 'a')
+    assert.ok(links.some(n => n.props.href === demo.videoUrl))
+    assert.ok(links.some(n => n.props.href === demo.transcriptUrl))
+  })
 })
 
 test('builder profile exposes only confirmed links with safe external attributes', () => {
@@ -108,6 +124,13 @@ test('builder profile exposes only confirmed links with safe external attributes
 
   const BuilderSection = loadComponent('../src/components/landing/BuilderSection.tsx')
   const tree = BuilderSection()
+  const portraits = collectNodes(tree).filter((n) => n.type === 'img')
+  assert.equal(portraits.length, 1)
+  assert.equal(portraits[0].props.src, '/assets/krushnakant-kulkarni.webp')
+  assert.equal(portraits[0].props.alt, 'Krushnakant Kulkarni')
+  assert.notEqual(portraits[0].props['aria-hidden'], true)
+  assert.equal(portraits[0].props.width, portraits[0].props.height)
+  assert.doesNotMatch(collectText(tree), /\bKK\b/)
   const anchors = collectNodes(tree).filter((n) => n.type === 'a')
   assert.equal(anchors.length, 3)
   for (const anchor of anchors) {
